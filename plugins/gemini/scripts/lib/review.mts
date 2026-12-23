@@ -1,4 +1,4 @@
-// review / audit のプロンプト組み立てと、構造化結果の取り出し・検証。
+// review / adversarial-review / audit のプロンプト組み立てと、構造化結果の取り出し・検証。
 import fs from "node:fs";
 import path from "node:path";
 
@@ -43,7 +43,7 @@ interface PromptInput {
   content: string;
 }
 
-export function buildReviewPrompt(root: string, command: "review" | "audit", input: PromptInput): string {
+export function buildReviewPrompt(root: string, command: "review" | "adversarial-review" | "audit", input: PromptInput): string {
   const template = fs.readFileSync(path.join(root, "prompts", `${command}.md`), "utf8");
   const focus = input.focus.trim();
   const variables: Record<string, string> = {

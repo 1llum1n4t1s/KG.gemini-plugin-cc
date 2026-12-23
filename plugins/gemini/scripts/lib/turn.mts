@@ -5,16 +5,19 @@ import process from "node:process";
 
 import { findAgy, ownDeadlineMs, readTimeoutSeconds, runOwned } from "./agy.mjs";
 import { CompanionError, parseCompanionArgs, type ParsedArgs } from "./args.mjs";
-import { classifyTurn, TurnRecorder, type ToolPolicy } from "./events.mjs";
+import { classifyTurn, TurnRecorder, WRITE_POLICY, type ToolPolicy } from "./events.mjs";
 import { JsonlFramer } from "./jsonl.mjs";
-import { brainDirectory, PLUGIN_ROOT } from "./paths.mjs";
+import { brainDirectory, canonical, PLUGIN_ROOT, PROTECTED_DIRECTORIES } from "./paths.mjs";
 import type { TurnReport } from "./render.mjs";
-import { compareSnapshots, takeSnapshot, type Snapshot, type WorkspaceChange } from "./workspace.mjs";
+import { compareSnapshots, splitChanges, takeSnapshot, type Snapshot, type WorkspaceChange } from "./workspace.mjs";
 
 export type Options = ParsedArgs["options"];
 
 // 解析はするが受け付けないフラグ。一覧から外すと本文扱いになり、黙って実行されるため。
-const UNSUPPORTED_FLAGS = ["write", "background", "resume", "resume-last", "stop-gate"];
+const UNSUPPORTED_FLAGS = ["background", "resume", "resume-last", "stop-gate"];
+const MAX_CHANGES = 50;
+
+const READ_ONLY_SETTINGS = path.join(PLUGIN_ROOT, "config", "read-only-settings.json");
 
 export function resolveDirectory(value: string | undefined): string {
   const directory = path.resolve(value ?? process.cwd());
@@ -43,10 +46,11 @@ export async function readTaskPrompt(file: string | undefined, positionals: stri
   return text;
 }
 
-function rejectUnsupportedFlags(options: Options): void {
+function rejectUnsupportedFlags(options: Options, allowWrite: boolean): void {
   for (const flag of UNSUPPORTED_FLAGS) {
-    if (options[flag]) throw new CompanionError(`--${flag} is not supported: this plugin only runs read-only in the foreground.`, "unsupported-option");
+    if (options[flag]) throw new CompanionError(`--${flag} is not supported: this plugin runs one new conversation in the foreground.`, "unsupported-option");
   }
+  if (options.write && !allowWrite) throw new CompanionError("--write is supported only by task.", "unsupported-option");
 }
 
 export interface Plan {
@@ -62,11 +66,24 @@ export interface Plan {
   /** 構造化結果の schema のパス。 */
   outputSchema?: string;
   policy?: ToolPolicy;
+  /** cwd の中のファイルの作成と編集を許す。gitRoot が要る。 */
+  write?: boolean;
 }
 
-function agyArguments(options: Options, outputSchema: string | undefined, timeoutSeconds: number): string[] {
+/**
+ * 書き込みを許すときの設定。write_file(*) の deny は allow より優先されて全部止まるので外し、
+ * cwd の外は agy の既定（承認が要る操作を、ヘッドレスでは断る）に任せる。
+ */
+function writeSettings(cwd: string): string {
+  const settings = JSON.parse(fs.readFileSync(READ_ONLY_SETTINGS, "utf8")) as { permissions: { deny: string[] } };
+  settings.permissions.deny = settings.permissions.deny.filter((rule) => rule !== "write_file(*)")
+    .concat(PROTECTED_DIRECTORIES.map((name) => `write_file(${path.join(cwd, name)})`));
+  return JSON.stringify(settings);
+}
+
+function agyArguments(options: Options, { outputSchema, write, cwd }: Plan, timeoutSeconds: number): string[] {
   const args = ["--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands",
-    "--settings", path.join(PLUGIN_ROOT, "config", "read-only-settings.json")];
+    "--settings", write ? writeSettings(cwd) : READ_ONLY_SETTINGS];
   if (options.model) args.push("--model", options.model as string);
   if (options.effort) args.push("--effort", options.effort as string);
   if (outputSchema) args.push("--json-schema", outputSchema);
@@ -88,7 +105,7 @@ export async function execute(options: Options, plan: Plan): Promise<Execution> 
   const recorder = new TurnRecorder();
   let received = false;
   const framer = new JsonlFramer((line) => { if (recorder.onLine(line)) received = true; });
-  const run = await runOwned(binary, agyArguments(options, plan.outputSchema, timeoutSeconds), {
+  const run = await runOwned(binary, agyArguments(options, plan, timeoutSeconds), {
     cwd: plan.cwd,
     input: `${JSON.stringify({ event: "user", message: { content: plan.prompt } })}\n`,
     timeoutMs: ownDeadlineMs(timeoutSeconds),
@@ -98,9 +115,13 @@ export async function execute(options: Options, plan: Plan): Promise<Execution> 
 
   let workspaceCheck = "skipped";
   let workspaceChanges: WorkspaceChange[] = [];
+  let changedFiles: WorkspaceChange[] = [];
   if (before) {
     try {
-      workspaceChanges = compareSnapshots(before, takeSnapshot(plan.gitRoot!));
+      const after = takeSnapshot(plan.gitRoot!);
+      if (plan.write) ({ changed: changedFiles, unexpected: workspaceChanges } = splitChanges(before, after, plan.gitRoot!, plan.cwd));
+      else workspaceChanges = compareSnapshots(before, after);
+      workspaceChanges = workspaceChanges.slice(0, MAX_CHANGES);
       workspaceCheck = "checked";
     } catch {
       workspaceCheck = "failed";
@@ -108,7 +129,8 @@ export async function execute(options: Options, plan: Plan): Promise<Execution> 
   }
   // 読み取りを許す場所の外で読んでよいのは、agy が今回の会話用に作る場所だけ。
   const brain = brainDirectory(recorder.sessionId);
-  const tools = recorder.auditTools(plan.cwd, brain ? [plan.readRoot, brain] : [plan.readRoot], plan.policy);
+  const { reportedWrites, ...tools } = recorder.auditTools(plan.cwd, brain ? [plan.readRoot, brain] : [plan.readRoot], plan.write ? WRITE_POLICY : plan.policy, brain);
+  const listed = new Set(changedFiles.map((item) => canonical(path.join(plan.gitRoot!, item.path))));
   const outcome = classifyTurn(run, recorder.result);
   return {
     text: recorder.result?.response ?? recorder.partialText(),
@@ -120,6 +142,8 @@ export async function execute(options: Options, plan: Plan): Promise<Execution> 
       ...tools,
       workspaceCheck,
       workspaceChanges,
+      changedFiles,
+      unlistedWrites: reportedWrites.filter((file) => !listed.has(file)),
       stopReason: outcome.stopReason,
       agyStatus: recorder.result?.status ?? null,
       usage: recorder.result?.usage ?? null,
@@ -133,6 +157,7 @@ export async function execute(options: Options, plan: Plan): Promise<Execution> 
 export function isIncomplete(report: TurnReport): boolean {
   return report.status !== "completed" || report.stopReason !== "end_turn" || report.turnStopUnconfirmed
     || report.unexpectedTools.length > 0 || report.outsideReads.length > 0
+    || report.outsideWrites.length > 0 || report.approvalStops.length > 0
     || report.workspaceChanges.length > 0 || report.workspaceCheck === "failed";
 }
 
@@ -146,8 +171,12 @@ function failedReport(options: Options, emptyResult: Record<string, unknown>, er
     permissionDenials: [],
     unexpectedTools: [],
     outsideReads: [],
+    outsideWrites: [],
+    approvalStops: [],
     workspaceCheck: "skipped",
     workspaceChanges: [],
+    changedFiles: [],
+    unlistedWrites: [],
     stopReason: null,
     agyStatus: null,
     usage: null,
@@ -167,12 +196,12 @@ function failedReport(options: Options, emptyResult: Record<string, unknown>, er
  * --json では、起動前の失敗も emptyResult を足した同じ形の JSON で返す。
  */
 export async function runReported(argv: string[], valueOptions: string[], emptyResult: Record<string, unknown>,
-  body: (options: Options, positionals: string[]) => Promise<boolean>): Promise<void> {
+  body: (options: Options, positionals: string[]) => Promise<boolean>, allowWrite = false): Promise<void> {
   let options: Options = {};
   try {
-    const parsed = parseCompanionArgs(argv, valueOptions, ["json", "wait", "fresh", ...UNSUPPORTED_FLAGS]);
+    const parsed = parseCompanionArgs(argv, valueOptions, ["json", "wait", "fresh", "write", ...UNSUPPORTED_FLAGS]);
     options = parsed.options;
-    rejectUnsupportedFlags(options);
+    rejectUnsupportedFlags(options, allowWrite);
     if (!await body(options, parsed.positionals)) process.exitCode = 1;
   } catch (error) {
     if (error instanceof CompanionError) options = error.parsedOptions ?? options;

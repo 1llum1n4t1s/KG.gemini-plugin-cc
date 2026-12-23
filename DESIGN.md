@@ -1,12 +1,12 @@
 # 設計
 
-Claude Code から Google Antigravity CLI（`agy`）を読み取り専用で呼ぶ。画像生成（`imagine`）だけは別の経路で、画像の保存は `companion` が行う。`companion` が 1 回の前景実行を所有し、状態ファイル・常駐プロセス・hook は持たない。
+Claude Code から Google Antigravity CLI（`agy`）を読み取り専用で呼ぶ。例外は、ファイルの編集を許す `task --write`（`/gemini:rescue`）と、画像の保存を `companion` が行う画像生成（`imagine`）の 2 つである。`companion` が 1 回の前景実行を所有し、状態ファイル・常駐プロセス・hook は持たない。
 
 ## 流れ
 
 1. 引数を解析し、受け付けないフラグはここで失敗にする。
 2. ワークスペースの agent 設定を検査する。
-3. 依頼文を組み立てる（review はコミット済みの差分、audit と task はファイル一覧と読み方の案内）。
+3. 依頼文を組み立てる（review と adversarial-review はコミット済みの差分、audit と task はファイル一覧と読み方の案内）。
 4. 作業ツリーを記録し、`agy` を stream-json で 1 回起動して stdin に依頼文を 1 行書く。
 5. イベントを集約し、ツール利用・終了状態・作業ツリーの差を判定する。
 
@@ -14,7 +14,7 @@ Claude Code から Google Antigravity CLI（`agy`）を読み取り専用で呼�
 
 ## 読み取り専用の不変条件
 
-4 層すべてを保つ。
+4 層すべてを保つ。`task --write` と `imagine` で変える点は、それぞれの節に書く。
 
 - **A: deny 設定。** `config/read-only-settings.json` で書き込み・コマンド・URL・MCP を拒否する。
 - **B: 起動前検査。** `agy` の cwd から git ルートまでの各ディレクトリに `.agents/hooks.json`・`.agents/mcp_config.json`・`.agents/plugins/<ディレクトリ>`・`.gemini/config.json` があれば起動しない。
@@ -23,6 +23,19 @@ Claude Code から Google Antigravity CLI（`agy`）を読み取り専用で呼�
 
 読み取りを許す場所はワークスペース（git ルート、git 管理外は cwd）で、例外は `agy` が今回の会話用に作る `~/.gemini/antigravity-cli/brain/<sessionId>` だけである。他の会話の `brain` は外とみなす。sessionId が無いか、パスの 1 要素として使えないときは例外を設けない。
 
+## 書き込みを許す実行（task --write）
+
+cwd の中のファイルの作成と編集だけを許す。git リポジトリでないとき、cwd が `.git`・`.agents`・`.gemini` の中のときは起動しない。ほかのコマンドは `--write` を受け付けない。以下の `agy` の動作は 1.6.3（Windows）で確認した。
+
+- **層 A:** `write_file(*)` の deny は allow より優先され、編集がすべて止まる。そのため外し、代わりに cwd 直下の `.git`・`.agents`・`.gemini` への `write_file` を拒否する。コマンド・URL・MCP の拒否は残す。allow は書かない。cwd の中は `agy` の既定で書け、外は承認が要る操作になり、ヘッドレスでは断られる。allow を書くと、`.env` などに対する `agy` 自身の保護も外れる。
+- **層 B:** 変えない。
+- **層 C:** `write_file` と `edit_file` を追加で許す。パスが cwd と今回の `brain` の外か、`.git`・`.agents`・`.gemini` の中（どの深さでも）なら `outsideWrites` に入れて未完了にする。書いた場所が分からないときも未完了にする。
+- **層 D:** cwd の中のファイルの差は `changedFiles` に、それ以外（cwd の外のファイル、HEAD、index、git の設定と hook）は `workspaceChanges` に分け、後者があれば未完了にする。どちらも元には戻さない。
+
+承認が要る操作が断られると、`agy` は会話を途中で終えながら `SUCCESS` を返す。これは `approvalStops` に入れ、読み取り専用の実行も含めて未完了にする。
+
+シェルを許さないので、モデルはテストの実行もファイルの削除・改名もできない。コマンドの書き込み先は制限できず、層 C でも追えないためである。
+
 ## 画像生成（imagine）
 
 `agy` は画像生成を内蔵のサブエージェント `image-generator` に任せ、画像を `~/.gemini/antigravity-cli/brain/<sessionId>` の直下に保存する（1.5.32 で確認。画像モデルは `gemini-nano-banana-3` で、選ぶ手段は無い）。層 C のままでは必ず未完了になるため、`imagine` に限って次のように変える。review・audit・task の 4 層は変えない。
@@ -30,6 +43,7 @@ Claude Code から Google Antigravity CLI（`agy`）を読み取り専用で呼�
 - 層 A はそのまま使う。層 D もワークスペースに対して行い、差があれば画像を保存しない。
 - 層 C は `generate_image`・`wait`・`send_message`（サーバーの混雑などで失敗したとき、親が `image-generator` へ再試行を頼むのに使う。1.5.32 で確認）と、種類が `image-generator` だけの `invoke_subagent` を追加で許す。種類が分からないもの、他の種類が混ざるもの、`define_subagent` は許可外のままにする。
 - サブエージェントの中の操作は追えないので、cwd を空の一時ディレクトリにし、ワークスペースの場所もファイル一覧も渡さない。読み取りを許す場所もそこだけにする。層 B はその一時ディレクトリから、それを含む git ルートまでに対して行う。一時ディレクトリは終了時に消す。
+- 参照画像（`--image`）は、先頭のバイトで画像と確かめてから `reference-<番号>` の名前で空の一時ディレクトリへコピーし、そのパスだけを依頼文に書く。元のファイルの場所は渡さず、名前だけを添える。モデルは `image-generator` に `generate_image` の `ImagePaths` として渡させる（1.6.3 で、渡るところまで確認。画像生成の利用枠が尽き、生成結果は未確認）。利用者が名指ししたファイルなので、ワークスペースの外でも受け付ける。渡せないときは、参照なしで生成させない。
 - 画像は `companion` が `--output` へコピーする。保存先は、リンクをたどった先がワークスペースの内側で `.git` の外にあることを起動前に確かめる。既存のファイルは上書きしない。
 - 画像かどうかは拡張子ではなく先頭のバイトで判定する（PNG・JPEG・WebP）。作り直しの途中の画像も残るため、応答がファイル名を挙げていればそれだけを保存する。
 - 完了の条件を満たさないときは保存せず、元の場所を `artifactDirectory` で示す。
@@ -43,12 +57,14 @@ git の比較は object 間だけを使う。作業ツリーと比較するコ�
 
 ## 完了の条件
 
-`agy` の status が `SUCCESS` で終了コード 0、かつ停止未確認・許可外ツール・ワークスペース外の読み取り・作業ツリーの変化が無いこと。imagine はさらに、画像を 1 枚以上保存できたこと。review と audit はさらに、構造化結果が有効で verdict が `incomplete` でないこと。それ以外は終了コード 1 で、有効な構造化結果があれば verdict を `incomplete` に書き換える。
+`agy` の status が `SUCCESS` で終了コード 0、かつ停止未確認・許可外ツール・ワークスペース外の読み取り・許していない場所への書き込み・承認待ちによる中断・作業ツリーの変化（`task --write` の `changedFiles` を除く）が無いこと。imagine はさらに、画像を 1 枚以上保存できたこと。review・adversarial-review・audit はさらに、構造化結果が有効で verdict が `incomplete` でないこと。それ以外は終了コード 1 で、有効な構造化結果があれば verdict を `incomplete` に書き換える。
 
 ## 限界
 
 - ワークスペース外の読み取りは deny では防げず、事後に検出するだけである。読んだ内容はすでにモデルへ送られている。検出するのはツールのパス引数だけで、`search_web` に含まれた内容は検査しない。
 - ignore されたパスとワークスペース外への書き込みは、層 D では検出できない。
+- `task --write` でも、`agy` はシステムの一時ディレクトリへの書き込みを承認なしで許す。防げず、`outsideWrites` で検出するだけである。
+- `task --write` が変えたファイルのうち、ignore されたものと、サブモジュールや入れ子のリポジトリの中のものは `changedFiles` に出ない。`agy` の報告をもとに `unlistedWrites` で示すが、`agy` は中断した会話で書いていないものも報告することがある。実行中に利用者が変えたファイルは、区別できずに `changedFiles` に入る。
 - 層 B は git ルートより上と、利用者のホームにある `agy` の設定を調べない。git 管理外では cwd だけを調べる。
 - 層 D は実行中に利用者や別のプロセスが行った変更も区別せず、差として報告する。
 - git 管理外の task は作業ツリーを照合しない（`workspaceCheck: "skipped"`）。

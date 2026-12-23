@@ -1,7 +1,6 @@
 ---
-description: Run a Gemini code review of the committed branch diff only
+description: Run a Gemini code review of the committed branch diff only. Sends the code to Google and uses the user's quota, so use it only when the user, or a skill the user started, asks for a Gemini review.
 argument-hint: '[--base <ref>] [--scope auto|branch] [--language <bcp47>] [focus ...]'
-disable-model-invocation: true
 allowed-tools: Read, Glob, Grep, Bash(bun:*), Bash(git:*)
 ---
 

@@ -31,7 +31,7 @@ if (process.env.FAKE_AGY_CHILD) {
     let stdin = "";
     process.stdin.setEncoding("utf8");
     for await (const chunk of process.stdin) stdin += chunk;
-    fs.writeFileSync(process.env.FAKE_AGY_RECORD!, JSON.stringify({ args, cwd: process.cwd(), stdin }));
+    fs.writeFileSync(process.env.FAKE_AGY_RECORD!, JSON.stringify({ args, cwd: process.cwd(), files: fs.readdirSync(process.cwd()), stdin }));
     for (const file of scenario.writeFiles ?? []) fs.writeFileSync(file, "written by fake agy\n");
     for (const file of scenario.writeImages ?? []) fs.writeFileSync(file, Buffer.from("ffd8ffe000104a4649460001", "hex"));
     for (const event of scenario.events ?? []) process.stdout.write(`${JSON.stringify(event)}\n`);

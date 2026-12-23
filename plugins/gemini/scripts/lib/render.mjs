@@ -1,3 +1,4 @@
+const describeChanges = (changes) => changes.map((item) => `${item.change} ${item.path}`).join(", ");
 /** 本文の後に stderr へ出す診断。終了コード 1 の理由を追えるようにする。 */
 export function diagnosticLines(report) {
     const lines = [];
@@ -13,11 +14,19 @@ export function diagnosticLines(report) {
     if (report.permissionDenials.length)
         lines.push(`${report.permissionDenials.length} tool call(s) were denied and not executed.`);
     if (report.unexpectedTools.length)
-        lines.push(`Tools outside the read-only allowlist were used and not confirmed as denied: ${report.unexpectedTools.join(", ")}`);
+        lines.push(`Tools outside the allowlist were used and not confirmed as denied: ${report.unexpectedTools.join(", ")}`);
     if (report.outsideReads.length)
         lines.push(`Files outside the workspace were read: ${report.outsideReads.join(", ")}`);
+    if (report.outsideWrites.length)
+        lines.push(`Files that must not be written were targeted: ${report.outsideWrites.join(", ")}`);
+    if (report.approvalStops.length)
+        lines.push(`agy stopped early because a tool call needed approval: ${report.approvalStops.join("; ")}`);
     if (report.workspaceChanges.length)
-        lines.push(`The workspace changed during the run (not reverted): ${report.workspaceChanges.map((item) => `${item.change} ${item.path}`).join(", ")}`);
+        lines.push(`The workspace changed during the run (not reverted): ${describeChanges(report.workspaceChanges)}`);
+    if (report.changedFiles.length)
+        lines.push(`Changed files: ${describeChanges(report.changedFiles)}`);
+    if (report.unlistedWrites.length)
+        lines.push(`Writes that agy reported but the workspace comparison does not show (ignored files, submodules, or unchanged files): ${report.unlistedWrites.join(", ")}`);
     if (report.workspaceCheck === "failed")
         lines.push("The workspace could not be checked after the run.");
     return lines;

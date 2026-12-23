@@ -23,6 +23,24 @@ export function resolveOutputDirectory(value, cwd, workspace) {
             throw new CompanionError(`--output is not a directory: ${current}`, "invalid-arguments");
     }
 }
+const EXTENSIONS = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp" };
+/** --image の値（cwd 基準）を、画像であることを確かめて返す。 */
+export function resolveReferenceImages(values, cwd) {
+    return values.map((value, index) => {
+        const source = path.resolve(cwd, value);
+        let mimeType = null;
+        try {
+            if (fs.statSync(source).isFile())
+                mimeType = imageType(source);
+        }
+        catch (error) {
+            throw new CompanionError(`The reference image could not be read: ${error.message}`, "invalid-arguments");
+        }
+        if (!mimeType)
+            throw new CompanionError(`--image must be a PNG, JPEG, or WebP file: ${source}`, "invalid-arguments");
+        return { source, name: `reference-${index + 1}.${EXTENSIONS[mimeType]}` };
+    });
+}
 function imageType(file) {
     const header = Buffer.alloc(12);
     const descriptor = fs.openSync(file, "r");

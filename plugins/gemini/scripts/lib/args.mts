@@ -16,8 +16,11 @@ export class CompanionError extends Error {
 // 短いオプションの別名。
 const SHORT_ALIASES: Record<string, string> = { C: "cwd", m: "model" };
 
+// 繰り返し指定でき、値を配列で返すオプション。
+const REPEATABLE = new Set(["image"]);
+
 export interface ParsedArgs {
-  options: Record<string, string | boolean | undefined>;
+  options: Record<string, string | boolean | string[] | undefined>;
   positionals: string[];
 }
 
@@ -48,7 +51,7 @@ function parseArgs(argv: string[], valueOptions: string[], booleanOptions: strin
     } else if (isOption && values.has(key)) {
       const value = inline ?? argv[index + 1];
       if (value === undefined) throw Object.assign(new CompanionError(`Missing value for ${token}.`, "invalid-arguments"), { parsedOptions: options });
-      options[key] = value;
+      options[key] = REPEATABLE.has(key) ? [...(options[key] as string[] | undefined ?? []), value] : value;
       if (inline === undefined) index += 1;
     } else {
       positionals.push(...argv.slice(index));

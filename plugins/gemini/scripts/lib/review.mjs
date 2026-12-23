@@ -1,4 +1,4 @@
-// review / audit のプロンプト組み立てと、構造化結果の取り出し・検証。
+// review / adversarial-review / audit のプロンプト組み立てと、構造化結果の取り出し・検証。
 import fs from "node:fs";
 import path from "node:path";
 import { CompanionError } from "./args.mjs";

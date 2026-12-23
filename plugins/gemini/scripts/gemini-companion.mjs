@@ -4,7 +4,7 @@ import process from "node:process";
 import { CompanionError } from "./lib/args.mjs";
 import { collectBranchReview, findGitRoot, gitOutput } from "./lib/git.mjs";
 import { runImagine } from "./lib/imagine.mjs";
-import { PLUGIN_ROOT } from "./lib/paths.mjs";
+import { canonical, hasProtectedDirectory, PLUGIN_ROOT, PROTECTED_DIRECTORIES } from "./lib/paths.mjs";
 import { diagnosticLines, renderReview } from "./lib/render.mjs";
 import { buildReviewPrompt, normalizeLanguageTag, readReviewResult } from "./lib/review.mjs";
 import { runSetup } from "./lib/setup.mjs";
@@ -15,10 +15,13 @@ const USAGE = `Usage: gemini-companion <command> [options]
 
   setup  [--json]
   review [--base <ref>] [--scope auto|branch] [--model <slug>] [--cwd <dir>] [--language <bcp47>] [--json] [-- focus]
+  adversarial-review  (same options as review)
   audit  [--model <slug>] [--cwd <dir>] [--language <bcp47>] [--json] [-- focus]
-  task   [--model <slug>] [--effort ${EFFORTS.join("|")}] [--cwd <dir>] [--prompt-file <path>] [--json] [-- prompt]
-  imagine [--output <dir>] [--aspect <w:h>] [--model <slug>] [--cwd <dir>] [--prompt-file <path>] [--json] [-- description]`;
+  task   [--write] [--model <slug>] [--effort ${EFFORTS.join("|")}] [--cwd <dir>] [--prompt-file <path>] [--json] [-- prompt]
+  imagine [--image <path>]... [--output <dir>] [--aspect <w:h>] [--model <slug>] [--cwd <dir>] [--prompt-file <path>] [--json] [-- description]`;
+const REVIEW_KINDS = { review: "Review", "adversarial-review": "Adversarial Review", audit: "Audit" };
 async function prepare(command, options, positionals) {
+    const branchReview = command === "review" || command === "adversarial-review";
     const effort = options.effort;
     if (effort !== undefined) {
         if (command !== "task")
@@ -27,8 +30,8 @@ async function prepare(command, options, positionals) {
             throw new CompanionError(`Unsupported --effort: ${effort}. Use one of ${EFFORTS.join(", ")}.`, "invalid-arguments");
     }
     const scope = options.scope ?? "auto";
-    if (command === "review" && scope !== "auto" && scope !== "branch") {
-        throw new CompanionError(`--scope ${scope} is not supported: review covers committed branch changes only. Use --scope branch or --base <ref>, or run audit.`, "unsupported-option");
+    if (branchReview && scope !== "auto" && scope !== "branch") {
+        throw new CompanionError(`--scope ${scope} is not supported: ${command} covers committed branch changes only. Use --scope branch or --base <ref>, or run audit.`, "unsupported-option");
     }
     if (command === "audit" && options.base !== undefined)
         throw new CompanionError("--base cannot be used with audit.", "invalid-arguments");
@@ -39,14 +42,20 @@ async function prepare(command, options, positionals) {
     const gitRoot = found ? path.resolve(found) : null;
     if (!gitRoot && command !== "task")
         throw new CompanionError(`${command} requires a git repository.`, "git");
+    const write = Boolean(options.write);
+    if (write && !gitRoot)
+        throw new CompanionError("task --write requires a git repository, so that the changes can be checked and reverted.", "git");
+    if (write && hasProtectedDirectory(path.relative(canonical(gitRoot), canonical(cwd)))) {
+        throw new CompanionError(`task --write cannot run in a ${PROTECTED_DIRECTORIES.join(", ")} directory.`, "invalid-arguments");
+    }
     // review / audit はリポジトリ全体が対象なのでルートで、task は指定された場所で動かす。
     const agyCwd = command === "task" ? cwd : gitRoot;
     assertNoAgentConfig(agyCwd, gitRoot ?? agyCwd);
     const target = { cwd: agyCwd, workspace: agyCwd, gitRoot, readRoot: gitRoot ?? agyCwd };
     if (command === "task") {
-        return { ...target, targetLabel: "task", prompt: `${request}\n\n${accessGuidance(agyCwd, gitRoot ? agyCwd : null)}\n` };
+        return { ...target, write, targetLabel: "task", prompt: `${request}\n\n${accessGuidance(agyCwd, gitRoot ? agyCwd : null, write)}\n` };
     }
-    const branch = command === "review" ? collectBranchReview(gitRoot, options.base) : null;
+    const branch = branchReview ? collectBranchReview(gitRoot, options.base) : null;
     const targetLabel = branch ? `branch diff against ${branch.baseRef} (committed changes only)` : "full repository";
     const content = branch?.content ?? `## Recent Commits\n\n${recentCommits(gitRoot)}\n`;
     const prompt = buildReviewPrompt(PLUGIN_ROOT, command, { focus: request, language, targetLabel, access: accessGuidance(agyCwd, agyCwd), content });
@@ -93,9 +102,9 @@ function runTextCommand(command, argv) {
         const plan = await prepare(command, options, positionals);
         const execution = await execute(options, plan);
         const json = Boolean(options.json);
-        return task ? reportTask(execution, json)
-            : reportReview(execution, json, { kind: command === "audit" ? "Audit" : "Review", targetLabel: plan.targetLabel });
-    });
+        return command === "task" ? reportTask(execution, json)
+            : reportReview(execution, json, { kind: REVIEW_KINDS[command], targetLabel: plan.targetLabel });
+    }, task);
 }
 async function main() {
     const [command, ...argv] = process.argv.slice(2);
@@ -107,7 +116,7 @@ async function main() {
         return runSetup(argv);
     if (command === "imagine")
         return runImagine(argv);
-    if (command === "review" || command === "audit" || command === "task")
+    if (command === "task" || Object.hasOwn(REVIEW_KINDS, command))
         return runTextCommand(command, argv);
     throw new CompanionError(`Unknown command: ${command}\n${USAGE}`, "invalid-arguments");
 }

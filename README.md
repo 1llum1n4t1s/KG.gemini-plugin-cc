@@ -1,6 +1,6 @@
 # Gemini plugin for Claude Code
 
-Use the Google Antigravity CLI (`agy`) from Claude Code to review code, audit a repository, ask a read-only question, or generate an image.
+Use the Google Antigravity CLI (`agy`) from Claude Code to review code, audit a repository, delegate a task, or generate an image.
 
 This project is derived from [openai/codex-plugin-cc](https://github.com/openai/codex-plugin-cc) by way of [KG.grok-plugin-cc](https://github.com/1llum1n4t1s/KG.grok-plugin-cc). It is **not affiliated with, endorsed by, or sponsored by Google**. See [NOTICE](NOTICE).
 
@@ -24,18 +24,30 @@ This project is derived from [openai/codex-plugin-cc](https://github.com/openai/
 | --- | --- |
 | `/gemini:setup` | Checks the executable and sign-in, and prints the available models and usage. |
 | `/gemini:review` | Reviews the **committed** branch diff only. Uncommitted changes are not reviewed. |
+| `/gemini:adversarial-review` | Reviews the same committed diff, but challenges the approach, tradeoffs, and assumptions. |
 | `/gemini:audit` | Audits the whole repository as it exists on disk. |
-| `/gemini:imagine` | Generates an image with Nano Banana and saves it in the workspace. |
+| `/gemini:rescue` | Delegates a task to Gemini. It can edit files in the repository when you ask for changes. |
+| `/gemini:imagine` | Generates an image with Nano Banana, optionally from reference images, and saves it in the workspace. |
 
-`review` accepts `--base <ref>`, `--model <slug>`, `--language <bcp47>`, and a free-form focus.
+Claude can also run these commands itself. Their descriptions tell it to do so only when you, or a skill you started, ask for them; `setup` may also run when `agy` is missing or not signed in.
 
-`imagine` accepts `--output <dir>` (default: `gemini-imagine/` in the current directory), `--aspect <w:h>`, `--model <slug>`, and a description:
+`review` and `adversarial-review` accept `--base <ref>`, `--model <slug>`, `--language <bcp47>`, and a free-form focus.
+
+`rescue` accepts `--write`, `--model <slug>`, `--effort <level>`, and a task. With `--write`, Gemini can create and edit files under the current directory of a git repository. It cannot run commands, so it cannot run tests or delete or rename files:
+
+```text
+/gemini:rescue Find out why the login test is flaky
+/gemini:rescue --write Fix the off-by-one error in src/range.ts
+```
+
+`imagine` accepts `--image <path>` (a reference image, or the image to edit; repeatable), `--output <dir>` (default: `gemini-imagine/` in the current directory), `--aspect <w:h>`, `--model <slug>`, and a description:
 
 ```text
 /gemini:imagine --aspect 16:9 A cat walking on a beach at sunset
+/gemini:imagine --image logo.png Change the background to light blue
 ```
 
-`agy` chooses the image model and the file name. With `agy` 1.5.32 the image model was Nano Banana 3 (`gemini-nano-banana-3`). `--model` selects the model that drives the run, not the image model. Images count against the quota of the account that `agy` is signed in to. Reference images and editing are not supported.
+`agy` chooses the image model and the file name. With `agy` 1.5.32 the image model was Nano Banana 3 (`gemini-nano-banana-3`). `--model` selects the model that drives the run, not the image model. Images count against the quota of the account that `agy` is signed in to. Reference images must be PNG, JPEG, or WebP files. They are sent to Google, and the originals are never changed.
 
 ## Companion CLI
 
@@ -50,14 +62,15 @@ bun --config=<plugin>/config/bunfig.toml --no-env-file <plugin>/scripts/gemini-c
 ```text
 setup  [--json]
 review [--base <ref>] [--scope auto|branch] [--model <slug>] [--cwd <dir>] [--language <bcp47>] [--json] [-- focus]
+adversarial-review  (same options as review)
 audit  [--model <slug>] [--cwd <dir>] [--language <bcp47>] [--json] [-- focus]
-task   [--model <slug>] [--effort none|low|medium|high|xhigh|max] [--cwd <dir>] [--prompt-file <path>] [--json] [-- prompt]
-imagine [--output <dir>] [--aspect <w:h>] [--model <slug>] [--cwd <dir>] [--prompt-file <path>] [--json] [-- description]
+task   [--write] [--model <slug>] [--effort none|low|medium|high|xhigh|max] [--cwd <dir>] [--prompt-file <path>] [--json] [-- prompt]
+imagine [--image <path>]... [--output <dir>] [--aspect <w:h>] [--model <slug>] [--cwd <dir>] [--prompt-file <path>] [--json] [-- description]
 ```
 
-All runs are in the foreground, and the model never writes to the workspace. For `imagine`, the companion itself copies the finished images into `--output`. `--write`, `--background`, `--resume`, `--resume-last`, and `--stop-gate` are rejected.
+All runs are in the foreground, and the model writes to the workspace only with `task --write`. For `imagine`, the companion itself copies the finished images into `--output`. `--background`, `--resume`, `--resume-last`, and `--stop-gate` are rejected, and so is `--write` for every other command.
 
-Exit code `0` means the run completed. `1` means it failed or is incomplete: do not treat the answer as approval. Use `--json` to see the reason (`status`, `stopReason`, `error`, `unexpectedTools`, `outsideReads`, `workspaceChanges`, `parseError`). For `imagine`, `images` lists the saved files, and `artifactDirectory` is where `agy` keeps the originals.
+Exit code `0` means the run completed. `1` means it failed or is incomplete: do not treat the answer as approval. Use `--json` to see the reason (`status`, `stopReason`, `error`, `unexpectedTools`, `outsideReads`, `outsideWrites`, `approvalStops`, `workspaceChanges`, `parseError`). For `task --write`, `changedFiles` lists the edited files that git can see; an incomplete run does not revert them. For `imagine`, `images` lists the saved files, and `artifactDirectory` is where `agy` keeps the originals.
 
 ## Environment variables
 
@@ -68,7 +81,7 @@ Exit code `0` means the run completed. `1` means it failed or is incomplete: do 
 
 ## Read-only protection and its limits
 
-The plugin denies writes, shell commands, network fetches, and MCP tools through a settings file, refuses to start when the workspace contains agent configuration, checks every tool call against an allowlist, and compares the workspace before and after the run. It **cannot prevent** reads outside the workspace; it only detects them afterwards. `imagine` has to allow the image generation subagent, whose own tool calls are not checked, so it runs in an empty temporary directory instead of the workspace. See [DESIGN.md](DESIGN.md) for the full list of limits.
+The plugin denies writes, shell commands, network fetches, and MCP tools through a settings file, refuses to start when the workspace contains agent configuration, checks every tool call against an allowlist, and compares the workspace before and after the run. It **cannot prevent** reads outside the workspace; it only detects them afterwards. `imagine` has to allow the image generation subagent, whose own tool calls are not checked, so it runs in an empty temporary directory instead of the workspace. `task --write` allows file edits under the current directory only: `agy` refuses other locations, except the system temporary directory, where a write is only detected afterwards. Edits to ignored files or inside submodules do not appear in `changedFiles`; they are listed separately in `unlistedWrites`, as reported by `agy`. See [DESIGN.md](DESIGN.md) for the full list of limits.
 
 File contents that the model reads, and the diff and file list in the prompt, are sent to the model provider through `agy`.
 

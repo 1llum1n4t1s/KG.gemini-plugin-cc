@@ -152,8 +152,8 @@ describe("launch and normal completion", () => {
         assert.ok(promptOf(outcome.record).startsWith("Find the bug. --write\n"));
         const report = outcome.json();
         assert.equal(report.finalMessage, "No bug.");
-        assert.deepEqual(Object.keys(report).sort(), ["agyStatus", "error", "finalMessage", "model", "outsideReads", "permissionDenials", "sessionId",
-            "status", "stderr", "stopReason", "turnStopUnconfirmed", "unexpectedTools", "usage", "workspaceChanges", "workspaceCheck"]);
+        assert.deepEqual(Object.keys(report).sort(), ["agyStatus", "approvalStops", "changedFiles", "error", "finalMessage", "model", "outsideReads", "outsideWrites", "permissionDenials", "sessionId",
+            "status", "stderr", "stopReason", "turnStopUnconfirmed", "unexpectedTools", "unlistedWrites", "usage", "workspaceChanges", "workspaceCheck"]);
     });
     test("task outside git skips the workspace check and the file list", async () => {
         const directory = newDirectory("plain");
@@ -313,6 +313,26 @@ describe("imagine", () => {
         assert.equal(again.code, 0, again.stdout + again.stderr);
         assert.deepEqual(fs.readdirSync(path.join(repo, "art")).sort(), ["cat_2-1.jpg", "cat_2.jpg"]);
     });
+    test("reference images are copied into the empty directory and named in the prompt", async () => {
+        const repo = newRepo();
+        const { brain, homeEnv } = newHome();
+        const outside = path.join(newDirectory("outside"), "photo.png");
+        fs.writeFileSync(outside, Buffer.from("ffd8ffe000104a4649460001", "hex"));
+        fs.writeFileSync(path.join(repo, "src", "logo.png"), Buffer.from("89504e470d0a1a0a0000000d", "hex"));
+        const scenario = { events: [subagent("image-generator"), resultEvent()], writeImages: [path.join(brain, "a.jpg")] };
+        const outcome = await run(repo, ["imagine", "--json", "--image", "src/logo.png", `--image=${outside}`, "--", "make it blue"], scenario, homeEnv);
+        assert.equal(outcome.code, 0, outcome.stdout + outcome.stderr);
+        // 拡張子は中身に合わせる。
+        assert.deepEqual(outcome.record.files.sort(), ["reference-1.png", "reference-2.jpg"]);
+        const prompt = promptOf(outcome.record);
+        for (const name of outcome.record.files)
+            assert.ok(prompt.includes(path.join(outcome.record.cwd, name)), name);
+        for (const expected of ["\"logo.png\"", "\"photo.png\"", "make it blue"])
+            assert.ok(prompt.includes(expected), expected);
+        assert.ok(!prompt.includes(repo) && !prompt.includes(path.dirname(outside)));
+        assert.equal(outcome.json().images.length, 1);
+        assert.equal(fs.existsSync(outcome.record.cwd), false);
+    });
     test("text output lists every image when the answer names none", async () => {
         const repo = newRepo();
         const { brain, homeEnv } = newHome();
@@ -394,13 +414,93 @@ describe("imagine", () => {
     test("bad options and unsafe output directories are refused before launch", async () => {
         const repo = newRepo();
         fs.symlinkSync(newDirectory("linked"), path.join(repo, "link"), "junction");
-        const cases = [["--output", ".."], ["--output", ".git/art"], ["--output", "link/art"], ["--output", "src/sum.ts/art"], ["--output", "cat.png"], ["--aspect", "wide"], ["--effort", "high"], ["--write"]];
+        const cases = [["--output", ".."], ["--output", ".git/art"], ["--output", "link/art"], ["--output", "src/sum.ts/art"], ["--output", "cat.png"], ["--aspect", "wide"], ["--effort", "high"], ["--write"],
+            ["--image", "missing.png"], ["--image", "src"], ["--image", "src/sum.ts"]];
         for (const extra of cases) {
             const outcome = await run(repo, ["imagine", "--json", ...extra, "--", "a cat"], { events: [resultEvent()] });
             assert.equal(outcome.code, 1, extra.join(" "));
             assert.equal(outcome.record, null, extra.join(" "));
             assert.deepEqual([outcome.json().status, outcome.json().images], ["failed", []]);
         }
+    });
+});
+describe("task --write", () => {
+    const DENIED = "Permission denied for write_file(x). Matches user-configured deny rule.";
+    test("allows edits under cwd and lists the changed files", async () => {
+        const repo = newRepo();
+        const cwd = path.join(repo, "src");
+        const events = [toolEvent("edit_file", "DONE", { Path: path.join(cwd, "sum.ts") }), toolEvent("write_file", "ERROR", { Path: path.join(cwd, ".git", "x") }, DENIED), resultEvent()];
+        const args = ["task", "--json", "--write", "--", "fix it"];
+        const outcome = await run(cwd, args, { events, writeFiles: [path.join(cwd, "sum.ts"), path.join(cwd, "new.ts")] });
+        assert.equal(outcome.code, 0, outcome.stdout + outcome.stderr);
+        const { deny } = JSON.parse(outcome.record.args[outcome.record.args.indexOf("--settings") + 1]).permissions;
+        assert.deepEqual(deny, ["command(*)", "read_url(*)", "execute_url(*)", "mcp(*)", ...[".git", ".agents", ".gemini"].map((name) => `write_file(${path.join(cwd, name)})`)]);
+        assert.match(promptOf(outcome.record), /You may create and edit files/);
+        const report = outcome.json();
+        assert.deepEqual(report.changedFiles, [{ path: "src/sum.ts", change: "modified" }, { path: "src/new.ts", change: "added" }]);
+        assert.deepEqual([report.workspaceChanges, report.outsideWrites, report.unexpectedTools, report.permissionDenials.length], [[], [], [], 1]);
+        const text = await run(cwd, ["task", "--write", "fix it"], { events: [resultEvent()], writeFiles: [path.join(cwd, "other.ts")] });
+        assert.match(text.stderr, /Changed files: added src\/other\.ts/);
+    });
+    test("changes outside cwd or to git metadata make the run incomplete", async () => {
+        const repo = newRepo();
+        const cwd = path.join(repo, "src");
+        const outcome = await run(cwd, ["task", "--json", "--write", "x"], { events: [resultEvent()], writeFiles: [path.join(repo, "root.ts"), path.join(repo, ".git", "hooks", "pre-push")] });
+        assert.equal(outcome.code, 1);
+        assert.deepEqual(outcome.json().workspaceChanges.map((item) => item.path).sort(), [".git/hooks/pre-push", "root.ts"]);
+        assert.deepEqual(outcome.json().changedFiles, []);
+    });
+    test("writes to a forbidden path, an approval stop, and other tools make the run incomplete", async () => {
+        const repo = newRepo();
+        const outside = path.join(newDirectory("elsewhere"), "x.txt");
+        const nested = path.join(repo, "sub", ".git", "config");
+        const cases = [
+            [toolEvent("write_file", "DONE", { Path: outside }), "outsideWrites"],
+            [toolEvent("write_file", "DONE", { Path: nested }), "outsideWrites"],
+            [toolEvent("write_file", "ERROR", { Path: path.join(repo, ".env") }, "user denied permission for write_file(.env)"), "approvalStops"],
+            [toolEvent("write_file", "DONE", { Path: path.join(repo, "linked", "x.txt") }), "outsideWrites"],
+            [toolEvent("write_file", "DONE", { Path: `${repo}${path.sep}sub${path.sep}.git.${path.sep}config` }), "outsideWrites"],
+            [toolEvent("write_file", "DONE", { TargetFile: outside }), "unexpectedTools"],
+            [toolEvent("run_command", "DONE"), "unexpectedTools"]
+        ];
+        fs.symlinkSync(path.dirname(outside), path.join(repo, "linked"), "junction");
+        for (const [event, field] of cases) {
+            const outcome = await run(repo, ["task", "--json", "--write", "x"], { events: [event, resultEvent()] });
+            assert.equal(outcome.code, 1, field);
+            assert.equal(outcome.json()[field].length, 1, field);
+        }
+    });
+    test("writes to the conversation's own directory are allowed and ignored files are reported", async () => {
+        const repo = newRepo();
+        const ignored = path.join(repo, "ignored", "x.txt");
+        const brain = path.join(os.homedir(), ".gemini", "antigravity-cli", "brain", "c", "plan.md");
+        const events = [toolEvent("write_file", "DONE", { Path: brain }), toolEvent("write_file", "DONE", { Path: ignored }), resultEvent()];
+        const outcome = await run(repo, ["task", "--json", "--write", "x"], { events });
+        assert.equal(outcome.code, 0, outcome.stdout + outcome.stderr);
+        assert.deepEqual(outcome.json().unlistedWrites, [ignored]);
+    });
+    test("an edited hook in the working tree makes the run incomplete under its real path", async () => {
+        const repo = newRepo();
+        write(repo, ".husky/pre-commit", "exit 0\n");
+        git(repo, "add", "-A");
+        git(repo, "commit", "-q", "-m", "hook");
+        git(repo, "config", "core.hooksPath", ".husky");
+        const outcome = await run(repo, ["task", "--json", "--write", "x"], { events: [resultEvent()], writeFiles: [path.join(repo, ".husky", "pre-commit")] });
+        assert.equal(outcome.code, 1);
+        assert.deepEqual(outcome.json().workspaceChanges, [{ path: ".husky/pre-commit", change: "modified" }]);
+    });
+    test("a protected working directory is refused", async () => {
+        const repo = newRepo();
+        write(repo, ".agents/skills/x.md", "x\n");
+        const outcome = await run(path.join(repo, ".agents", "skills"), ["task", "--json", "--write", "x"], { events: [resultEvent()] });
+        assert.equal(outcome.code, 1);
+        assert.equal(outcome.record, null);
+    });
+    test("a directory outside git is refused", async () => {
+        const outcome = await run(newDirectory("plain"), ["task", "--json", "--write", "x"], { events: [resultEvent()] }, { GIT_CEILING_DIRECTORIES: temp });
+        assert.equal(outcome.code, 1);
+        assert.equal(outcome.record, null);
+        assert.equal(outcome.json().error.classification, "git");
     });
 });
 describe("refusals before launch", () => {
@@ -415,15 +515,17 @@ describe("refusals before launch", () => {
     }
     test("write, background, and resume flags", async () => {
         const repo = newRepo();
-        for (const flag of ["--write", "--background", "--resume", "--resume-last", "--stop-gate"]) {
+        for (const flag of ["--background", "--resume", "--resume-last", "--stop-gate"]) {
             await refused(repo, ["task", "--json", flag, "fix it"], "unsupported-option");
         }
         // ホストが生の引数列を 1 引数で渡した場合も、フラグは本文にしない。
-        await refused(repo, ["task", "--json --write fix it"], "unsupported-option");
+        await refused(repo, ["task", "--json --resume fix it"], "unsupported-option");
+        for (const command of ["review", "adversarial-review", "audit"])
+            await refused(repo, [command, "--json", "--write"], "unsupported-option");
         await refused(repo, ["audit", "--json", "--effort", "high"], "unsupported-option");
-        const text = await run(repo, ["task", "--write", "fix it"]);
+        const text = await run(repo, ["task", "--resume", "fix it"]);
         assert.equal(text.code, 1);
-        assert.match(text.stderr, /--write is not supported/);
+        assert.match(text.stderr, /--resume is not supported/);
         assert.equal(text.record, null);
     });
     test("agent configuration in the workspace", async () => {
@@ -479,19 +581,22 @@ describe("refusals before launch", () => {
         git(repo, "commit", "-q", "-m", "big");
         await refused(repo, ["review", "--json"], "input-too-large");
     });
-    test("review embeds the committed branch diff only", async () => {
-        const repo = newRepo();
-        git(repo, "checkout", "-q", "-b", "feature");
-        write(repo, "src/sum.ts", "export const sum = 2;\n");
-        git(repo, "commit", "-q", "-am", "change sum");
-        write(repo, "src/sum.ts", "export const sum = 3;\n");
-        const outcome = await run(repo, ["review", "--json"], { events: recorded(repo) });
-        assert.equal(outcome.code, 0, outcome.stdout + outcome.stderr);
-        const prompt = promptOf(outcome.record);
-        for (const expected of ["branch diff against main (committed changes only)", "change sum", "+export const sum = 2;", "Do not use run_command"])
-            assert.ok(prompt.includes(expected), expected);
-        assert.ok(!prompt.includes("sum = 3"));
-    });
+    for (const command of ["review", "adversarial-review"])
+        test(`${command} embeds the committed branch diff only`, async () => {
+            const repo = newRepo();
+            git(repo, "checkout", "-q", "-b", "feature");
+            write(repo, "src/sum.ts", "export const sum = 2;\n");
+            git(repo, "commit", "-q", "-am", "change sum");
+            write(repo, "src/sum.ts", "export const sum = 3;\n");
+            const outcome = await run(repo, [command, "--json"], { events: recorded(repo) });
+            assert.equal(outcome.code, 0, outcome.stdout + outcome.stderr);
+            const prompt = promptOf(outcome.record);
+            for (const expected of ["branch diff against main (committed changes only)", "change sum", "+export const sum = 2;", "Do not use run_command"])
+                assert.ok(prompt.includes(expected), expected);
+            assert.ok(!prompt.includes("sum = 3"));
+            assert.ok(!prompt.includes("{{"));
+            assert.equal(prompt.includes("adversarial software review"), command === "adversarial-review");
+        });
 });
 describe("files planted in the workspace are not executed", () => {
     test("PATH entries inside the workspace are skipped", () => {

@@ -6,6 +6,14 @@ import { fileURLToPath } from "node:url";
 
 export const PLUGIN_ROOT = path.resolve(fileURLToPath(new URL("../..", import.meta.url)));
 
+/** task --write でも書かせないディレクトリ。git の設定・hook と、次回の agy が読む設定。 */
+export const PROTECTED_DIRECTORIES = [".git", ".agents", ".gemini"];
+
+/** 相対パスのどこかに保護するディレクトリがあるか。Windows は要素の末尾のドットと空白を無視して開くので、落として比べる。 */
+export function hasProtectedDirectory(relative: string): boolean {
+  return relative.split(/[\\/]/).some((name) => PROTECTED_DIRECTORIES.includes(name.replace(/[. ]+$/, "").toLowerCase()));
+}
+
 // 存在しないパスは、存在する祖先まで実体化してから残りを足す（短いファイル名やリンクの表記差を揃える）。
 export function canonical(target: string): string {
   const resolved = path.resolve(target);

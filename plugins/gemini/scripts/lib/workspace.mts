@@ -5,9 +5,9 @@ import path from "node:path";
 
 import { CompanionError } from "./args.mjs";
 import { escapeFormatControls, findGitRoot, gitOutput, runGit } from "./git.mjs";
+import { hasProtectedDirectory, isInside, PROTECTED_DIRECTORIES } from "./paths.mjs";
 
 const MAX_LISTING_BYTES = 64 * 1024;
-const MAX_CHANGES = 50;
 
 /** agy が読み込む設定がワークスペースにあると deny を迂回できるので、起動しない（層 B）。 */
 export function assertNoAgentConfig(cwd: string, root: string): void {
@@ -53,11 +53,20 @@ function listFiles(cwd: string): string[] {
  * ヘッドレスの agy はファイルの一覧も検索もできないため、読むべきパスを依頼文に含める。
  * listingCwd が null（git 管理外）のときは一覧を付けない。
  */
-export function accessGuidance(agyCwd: string, listingCwd: string | null): string {
+export function accessGuidance(agyCwd: string, listingCwd: string | null, writable = false): string {
   const lines = [
     "<workspace_access>",
-    "This session is read-only. Shell commands are denied, and you cannot list or search directories.",
-    "Do not use run_command, any file write or edit tool, schedule, or subagents.",
+    ...(writable ? [
+      "You may create and edit files in the workspace directory with write_file and edit_file, passing absolute paths. Change only what the task needs.",
+      "Shell commands are denied, and you cannot list or search directories. You cannot delete, rename, or run anything.",
+      "Do not use run_command, schedule, or subagents.",
+      `Do not write outside the workspace directory, in ${PROTECTED_DIRECTORIES.join(", ")} directories, or in the active git hooks directory. Such a write makes the run fail.`,
+      "The working tree may already contain the user's uncommitted changes. Keep them.",
+      "In the final answer, list the files you changed, the commands the user should run to verify the change, and anything you could not do."
+    ] : [
+      "This session is read-only. Shell commands are denied, and you cannot list or search directories.",
+      "Do not use run_command, any file write or edit tool, schedule, or subagents."
+    ]),
     `The workspace directory is ${agyCwd}. Do not read files outside it.`,
     "Read files with read_file, passing absolute paths."
   ];
@@ -82,6 +91,8 @@ export interface Snapshot {
   head: string;
   index: Map<string, string>;
   files: Map<string, string>;
+  /** git の config・hooks・info/exclude。 */
+  gitFiles: Map<string, string>;
 }
 
 export interface WorkspaceChange {
@@ -113,17 +124,24 @@ export function takeSnapshot(root: string): Snapshot {
     index.set(name, `${index.get(name) ?? ""}${record.slice(0, separator)};`);
   }
   const files = new Map<string, string>();
-  const add = (label: string, value: string | null) => { if (value !== null) files.set(label, value); };
-  for (const name of listFiles(root)) add(name, stat(path.join(root, name)));
+  for (const name of listFiles(root)) {
+    const value = stat(path.join(root, name));
+    if (value !== null) files.set(name, value);
+  }
+  const gitFiles = new Map<string, string>();
+  const add = (label: string, value: string | null) => { if (value !== null) gitFiles.set(label, value); };
   const [config, worktreeConfig, exclude, hooks] = gitOutput(root, ["rev-parse", "--git-path", "config", "--git-path", "config.worktree", "--git-path", "info/exclude", "--git-path", "hooks"])
     .split("\n").map((line) => path.resolve(root, line.trim()));
   add(".git/config", contentHash(config!));
   add(".git/config.worktree", contentHash(worktreeConfig!));
   add(".git/info/exclude", contentHash(exclude!));
   if (fs.statSync(hooks!, { throwIfNoEntry: false })?.isDirectory()) {
-    for (const name of fs.readdirSync(hooks!)) add(`.git/hooks/${name}`, contentHash(path.join(hooks!, name)));
+    // core.hooksPath が作業ツリーの中を指すこともあるので、実際の場所を示す。
+    const inside = isInside(hooks!, root);
+    const label = inside ? path.relative(root, hooks!).split(path.sep).join("/") : ".git/hooks";
+    for (const name of fs.readdirSync(hooks!)) add(`${label}/${name}`, contentHash(path.join(hooks!, name)));
   }
-  return { head: head.status === 0 ? head.stdout.trim() : "", index, files };
+  return { head: head.status === 0 ? head.stdout.trim() : "", index, files, gitFiles };
 }
 
 function compareMaps(before: Map<string, string>, after: Map<string, string>, changes: Map<string, WorkspaceChange["change"]>): void {
@@ -137,6 +155,21 @@ export function compareSnapshots(before: Snapshot, after: Snapshot): WorkspaceCh
   const changes = new Map<string, WorkspaceChange["change"]>();
   if (before.head !== after.head) changes.set("HEAD", "modified");
   compareMaps(before.files, after.files, changes);
+  compareMaps(before.gitFiles, after.gitFiles, changes);
   compareMaps(before.index, after.index, changes);
-  return [...changes].slice(0, MAX_CHANGES).map(([name, change]) => ({ path: name, change }));
+  return [...changes].map(([name, change]) => ({ path: name, change }));
+}
+
+/**
+ * 書き込みを許した実行の差を、cwd の中のファイルの変更（changed）と、それ以外（unexpected）に分ける。
+ * HEAD・index・git の設定は、書き込みを許しても変わらないはずなので unexpected にする。
+ */
+export function splitChanges(before: Snapshot, after: Snapshot, root: string, cwd: string): { changed: WorkspaceChange[]; unexpected: WorkspaceChange[] } {
+  const writeRoot = path.relative(fs.realpathSync.native(root), fs.realpathSync.native(cwd));
+  const allowed = ({ path: name }: WorkspaceChange) =>
+    isInside(path.resolve(root, name), path.resolve(root, writeRoot)) && !hasProtectedDirectory(name);
+  const none = { head: "", index: new Map(), gitFiles: new Map() };
+  const files = compareSnapshots({ ...before, ...none }, { ...after, ...none });
+  const metadata = compareSnapshots({ ...before, files: new Map() }, { ...after, files: new Map() });
+  return { changed: files.filter(allowed), unexpected: [...metadata, ...files.filter((item) => !allowed(item))] };
 }

@@ -2,14 +2,36 @@
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { canonical, isInside } from "./paths.mjs";
+import { canonical, hasProtectedDirectory, isInside } from "./paths.mjs";
 /** 読み取り専用とみなすツール（不変条件の層 C）。 */
 const ALLOWED_TOOLS = new Set(["view_file", "read_file", "list_dir", "grep_search", "find_by_name", "finish", "search_web"]);
+/** task --write だけが使う。中身を書く場所は auditTools の writeRoot で別に調べる。 */
+const WRITE_TOOLS = new Set(["write_file", "edit_file"]);
+export const WRITE_POLICY = { tools: WRITE_TOOLS, subagentTypes: new Set() };
 export const IMAGINE_POLICY = { tools: new Set(["generate_image", "send_message", "wait"]), subagentTypes: new Set(["image-generator"]) };
 const READ_ONLY_POLICY = { tools: new Set(), subagentTypes: new Set() };
 // deny 設定が実行前に止めたときの文面。これ以外の ERROR は、途中まで実行された可能性がある。
 const DENIED_BY_RULE = "Matches user-configured deny rule";
+// 規則で決まらず承認が要る操作を、ヘッドレスの agy が自動で断ったときの文面。そこで会話も終わる。
+const APPROVAL_REFUSED = "user denied permission";
 const PATH_PARAMETERS = ["Path", "AbsolutePath", "DirectoryPath", "SearchPath", "SearchDirectory"];
+function resolveToolPath(raw, relativeBase) {
+    let target = raw;
+    if (raw.startsWith("file:")) {
+        try {
+            target = fileURLToPath(raw);
+        }
+        catch { /* 解釈できない URI は文字列のまま判定する。 */ }
+    }
+    else if (raw === "~" || /^~[\\/]/.test(raw)) {
+        target = path.join(os.homedir(), raw.slice(1));
+    }
+    return canonical(path.resolve(relativeBase, target));
+}
+/** root の内側で、git と agent の設定（どの深さでも）の外か。 */
+function isWritable(target, root) {
+    return isInside(target, root) && !hasProtectedDirectory(path.relative(root, target));
+}
 export class TurnRecorder {
     sessionId = null;
     model = null;
@@ -70,13 +92,18 @@ export class TurnRecorder {
      * ツール利用を判定する。deny 設定による拒否は実行されていないので記録だけにする。
      * サブエージェントは中の操作を追えないので、状態にかかわらず許可外にする。
      * 例外は policy が種類を挙げたサブエージェントの起動だけ。
-     * relativeBase は agy の cwd、roots は読み取りを許すディレクトリ。
+     * relativeBase は agy の cwd、roots は読み取りを許すディレクトリ。書き込みは relativeBase と brain だけに許す。
      */
-    auditTools(relativeBase, roots, policy = READ_ONLY_POLICY) {
+    auditTools(relativeBase, roots, policy = READ_ONLY_POLICY, brain = null) {
         const permissionDenials = [];
         const unexpectedTools = new Set();
         const outsideReads = new Set();
+        const outsideWrites = new Set();
+        const approvalStops = [];
+        const reportedWrites = new Set();
         const allowedRoots = roots.map(canonical);
+        const writeRoot = canonical(relativeBase);
+        const writeBrain = brain && canonical(brain);
         for (const step of this.#steps.values()) {
             if (step.subagent && step.tool === "invoke_subagent" && step.subagentTypes.size > 0
                 && [...step.subagentTypes].every((type) => policy.subagentTypes.has(type)))
@@ -88,26 +115,40 @@ export class TurnRecorder {
                     unexpectedTools.add(step.tool);
                 continue;
             }
+            if (step.state === "ERROR" && step.message.includes(APPROVAL_REFUSED)) {
+                approvalStops.push(`${step.tool}: ${step.message}`);
+                continue;
+            }
+            if (WRITE_TOOLS.has(step.tool)) {
+                // deny 設定による拒否のほかは、ERROR でも途中まで書いた可能性があるので場所を調べる。
+                if (step.state === "ERROR" && step.message.includes(DENIED_BY_RULE)) {
+                    permissionDenials.push(`${step.tool}: ${step.message}`);
+                    continue;
+                }
+                // 書いた場所が分からなければ、許した場所かどうかを確かめられない。
+                if (!step.paths.size)
+                    unexpectedTools.add(step.tool);
+                for (const raw of step.paths) {
+                    const resolved = resolveToolPath(raw, relativeBase);
+                    if (writeBrain && isInside(resolved, writeBrain))
+                        continue;
+                    if (!isWritable(resolved, writeRoot))
+                        outsideWrites.add(resolved);
+                    else if (step.state === "DONE")
+                        reportedWrites.add(resolved);
+                }
+                continue;
+            }
             // ERROR は読めていない。DONE にならないまま終わった読み取りは、読めた可能性があるので検査する。
             if (step.state === "ERROR")
                 continue;
             for (const raw of step.paths) {
-                let target = raw;
-                if (raw.startsWith("file:")) {
-                    try {
-                        target = fileURLToPath(raw);
-                    }
-                    catch { /* 解釈できない URI は文字列のまま判定する。 */ }
-                }
-                else if (raw === "~" || /^~[\\/]/.test(raw)) {
-                    target = path.join(os.homedir(), raw.slice(1));
-                }
-                const resolved = canonical(path.resolve(relativeBase, target));
+                const resolved = resolveToolPath(raw, relativeBase);
                 if (!allowedRoots.some((root) => isInside(resolved, root)))
                     outsideReads.add(resolved);
             }
         }
-        return { permissionDenials, unexpectedTools: [...unexpectedTools], outsideReads: [...outsideReads] };
+        return { permissionDenials, unexpectedTools: [...unexpectedTools], outsideReads: [...outsideReads], outsideWrites: [...outsideWrites], approvalStops, reportedWrites: [...reportedWrites] };
     }
 }
 function resultErrorMessage(result) {

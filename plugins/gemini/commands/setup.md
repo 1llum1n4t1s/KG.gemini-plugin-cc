@@ -1,6 +1,5 @@
 ---
-description: Check Antigravity CLI installation, sign-in, models, and usage
-disable-model-invocation: true
+description: Check Antigravity CLI installation, sign-in, models, and usage. Use it when the user, or a skill the user started, asks for this check, or when another gemini command reports that agy is missing or not signed in.
 allowed-tools: Bash(bun:*)
 ---
 

@@ -5,19 +5,31 @@ import path from "node:path";
 
 import { CompanionError } from "./args.mjs";
 import { IMAGINE_POLICY } from "./events.mjs";
-import { findGitRoot } from "./git.mjs";
-import { findGeneratedImages, resolveOutputDirectory, saveImages, type SavedImage } from "./images.mjs";
+import { escapeFormatControls, findGitRoot } from "./git.mjs";
+import { findGeneratedImages, resolveOutputDirectory, resolveReferenceImages, saveImages, type ReferenceImage, type SavedImage } from "./images.mjs";
 import { brainDirectory } from "./paths.mjs";
 import { diagnosticLines } from "./render.mjs";
 import { execute, isIncomplete, readTaskPrompt, resolveDirectory, runReported, type Execution, type Options } from "./turn.mjs";
 import { createScratchDirectory } from "./workspace.mjs";
 
-function imaginePrompt(description: string, aspect: string | undefined): string {
+function referenceGuidance(references: ReferenceImage[], directory: string): string[] {
+  if (!references.length) return [];
+  return [
+    "Use the reference images below. Give their absolute paths to the image-generator subagent, and have it pass all of them to generate_image as input images (ImagePaths).",
+    ...references.map(({ source, name }) =>
+      `- ${path.join(directory, name)} (original file name: ${escapeFormatControls(JSON.stringify(path.basename(source)))})`),
+    "If the reference images cannot be passed to generate_image, do not generate an image without them. Say so instead."
+  ];
+}
+
+/** references は directory へコピー済みの参照画像。 */
+function imaginePrompt(description: string, aspect: string | undefined, references: ReferenceImage[], directory: string): string {
   return [
     "Generate the image described below with your image generation capability (the image-generator subagent).",
     "Generate exactly one image unless the description asks for more.",
     ...(aspect ? [`Aspect ratio: ${aspect}.`] : []),
-    "Do not run commands, write any other file, read any file, or use any other subagent.",
+    ...referenceGuidance(references, directory),
+    `Do not run commands, write any other file, read any ${references.length ? "other " : ""}file, or use any other subagent.`,
     "Reply with the absolute path of each final image.",
     "", "<image_description>", description, "</image_description>", ""
   ].join("\n");
@@ -32,7 +44,8 @@ async function prepare(options: Options, positionals: string[]) {
   const found = findGitRoot(workspace);
   const gitRoot = found ? path.resolve(found) : null;
   const output = resolveOutputDirectory(options.output as string | undefined, workspace, gitRoot ?? workspace);
-  return { workspace, gitRoot, output, prompt: imaginePrompt(description, aspect) };
+  const references = resolveReferenceImages((options.image as string[] | undefined) ?? [], workspace);
+  return { workspace, gitRoot, output, description, aspect, references };
 }
 
 /** 完了した実行の画像だけを保存する。保存できなければ理由を report.error に入れる。 */
@@ -72,12 +85,14 @@ function removeScratch(scratch: string): void {
 
 export function runImagine(argv: string[]): Promise<void> {
   const emptyResult = { finalMessage: "", images: [], artifactDirectory: null };
-  return runReported(argv, ["model", "effort", "cwd", "prompt-file", "output", "aspect"], emptyResult, async (options, positionals) => {
-    const { output, ...target } = await prepare(options, positionals);
+  return runReported(argv, ["model", "effort", "cwd", "prompt-file", "output", "aspect", "image"], emptyResult, async (options, positionals) => {
+    const { output, description, aspect, references, ...target } = await prepare(options, positionals);
     // サブエージェントの中の操作は追えないので、ワークスペースではなく空のディレクトリで動かす。
     const scratch = createScratchDirectory(os.tmpdir());
     try {
-      const execution = await execute(options, { ...target, cwd: scratch, readRoot: scratch, policy: IMAGINE_POLICY });
+      for (const { source, name } of references) fs.copyFileSync(source, path.join(scratch, name));
+      const prompt = imaginePrompt(description, aspect, references, scratch);
+      const execution = await execute(options, { ...target, prompt, cwd: scratch, readRoot: scratch, policy: IMAGINE_POLICY });
       const artifactDirectory = brainDirectory(execution.report.sessionId);
       const images = collectImages(execution, artifactDirectory, output);
       if (options.json) console.log(JSON.stringify({ ...execution.report, finalMessage: execution.text, images, artifactDirectory }, null, 2));

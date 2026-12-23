@@ -13,6 +13,8 @@ export class CompanionError extends Error {
 }
 // 短いオプションの別名。
 const SHORT_ALIASES = { C: "cwd", m: "model" };
+// 繰り返し指定でき、値を配列で返すオプション。
+const REPEATABLE = new Set(["image"]);
 /**
  * 最初の非オプション（未知のオプションを含む）が出た時点で解析を打ち切り、残りを丸ごと本文にする。
  * 本文中の `--write` などをフラグとして解釈しないため。
@@ -41,7 +43,7 @@ function parseArgs(argv, valueOptions, booleanOptions) {
             const value = inline ?? argv[index + 1];
             if (value === undefined)
                 throw Object.assign(new CompanionError(`Missing value for ${token}.`, "invalid-arguments"), { parsedOptions: options });
-            options[key] = value;
+            options[key] = REPEATABLE.has(key) ? [...(options[key] ?? []), value] : value;
             if (inline === undefined)
                 index += 1;
         }

@@ -1,7 +1,6 @@
 ---
-description: Run a Gemini audit of the entire existing codebase, ignoring the current diff
+description: Run a Gemini audit of the entire existing codebase, ignoring the current diff. Sends the code to Google and uses the user's quota, so use it only when the user, or a skill the user started, asks for a Gemini audit.
 argument-hint: '[--language <bcp47>] [focus ...]'
-disable-model-invocation: true
 allowed-tools: Read, Glob, Grep, Bash(bun:*), Bash(git:*)
 ---
 
