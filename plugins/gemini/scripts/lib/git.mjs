@@ -1,0 +1,95 @@
+// 読み取り専用の git 実行と、コミット済みブランチ差分の収集。
+// 引数の組み立てと branch 比較は grok-plugin-cc の git.mts / git-parse.mts から移植した。
+// 作業ツリーと比較するコマンド（status、引数なしの diff など）は clean/process filter を実行するので使わない。
+import { spawnSync } from "node:child_process";
+import process from "node:process";
+import { findExecutable } from "./agy.mjs";
+import { CompanionError } from "./args.mjs";
+// 子 git にも継承される -c とフラグで、設定由来の外部実行を抑える。
+const GLOBAL_ARGS = [
+    "--no-pager", "--no-optional-locks", "--no-lazy-fetch",
+    "-c", "core.fsmonitor=false", "-c", "log.showSignature=false",
+    "-c", "format.pretty=medium", "-c", "log.diffMerges=off", "-c", "diff.submodule=short",
+    "-c", "core.quotePath=false"
+];
+const MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
+const MAX_DIFF_BYTES = 512 * 1024;
+export function runGit(cwd, args, maxBuffer = MAX_OUTPUT_BYTES) {
+    const binary = findExecutable("git", process.env, [cwd, process.cwd()]);
+    if (!binary)
+        throw new CompanionError("git was not found on PATH.", "git");
+    const [command, ...rest] = args;
+    const diffFlags = command === "diff" || command === "log" ? ["--no-ext-diff", "--no-textconv"] : [];
+    const result = spawnSync(binary, [...GLOBAL_ARGS, command, ...diffFlags, ...rest], {
+        cwd, encoding: "utf8", maxBuffer, shell: false, windowsHide: true, env: { ...process.env, LC_ALL: "C" }
+    });
+    const tooLarge = result.error?.code === "ENOBUFS";
+    if (result.error && !tooLarge)
+        throw new CompanionError(`git could not run: ${result.error.message}`, "git");
+    return { status: result.status, stdout: result.stdout ?? "", stderr: result.stderr ?? "", tooLarge };
+}
+export function gitOutput(cwd, args) {
+    const result = runGit(cwd, args);
+    if (result.tooLarge || result.status !== 0) {
+        throw new CompanionError(`git ${args.join(" ")} failed: ${result.tooLarge ? "output too large" : result.stderr.trim()}`, "git");
+    }
+    return result.stdout;
+}
+/** リポジトリのルートを返す。git 管理外なら null。 */
+export function findGitRoot(cwd) {
+    const result = runGit(cwd, ["rev-parse", "--show-toplevel"]);
+    if (result.status === 0)
+        return result.stdout.trim();
+    if (/^fatal: not a git repository(?:[ (:]|$)/m.test(result.stderr))
+        return null;
+    throw new CompanionError(`git repository lookup failed: ${result.stderr.trim()}`, "git");
+}
+/** 双方向制御やゼロ幅の書式文字を見える形にする。 */
+export function escapeFormatControls(text) {
+    return text.replace(/[\u061C\u200B-\u200F\u202A-\u202E\u2066-\u2069\u2028\u2029\uFEFF]/g, (char) => `\\u${char.codePointAt(0).toString(16).padStart(4, "0")}`);
+}
+function detectDefaultBranch(root) {
+    const symbolic = runGit(root, ["symbolic-ref", "refs/remotes/origin/HEAD"]);
+    const remoteHead = symbolic.stdout.trim();
+    if (symbolic.status === 0 && remoteHead.startsWith("refs/remotes/origin/"))
+        return remoteHead.slice("refs/remotes/".length);
+    for (const candidate of ["main", "master", "trunk"]) {
+        if (runGit(root, ["show-ref", "--verify", "--quiet", `refs/heads/${candidate}`]).status === 0)
+            return candidate;
+        if (runGit(root, ["show-ref", "--verify", "--quiet", `refs/remotes/origin/${candidate}`]).status === 0)
+            return `origin/${candidate}`;
+    }
+    throw new CompanionError("The default branch could not be detected. Pass --base <ref>.", "git");
+}
+function section(title, body) {
+    return [`## ${title}`, "", body.trim() ? body : "(none)", ""].join("\n");
+}
+/** base との merge-base から HEAD までのコミット済み差分を集める。 */
+export function collectBranchReview(root, base) {
+    const baseRef = base ?? detectDefaultBranch(root);
+    const commit = (ref) => gitOutput(root, ["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`]).trim();
+    const head = commit("HEAD");
+    const mergeBase = gitOutput(root, ["merge-base", head, commit(baseRef)]).trim();
+    const range = `${mergeBase}..${head}`;
+    // raw の object 比較は内容を変換しない。サブモジュールは中身を読めないので失敗にする。
+    const raw = gitOutput(root, ["diff", "--raw", "--no-renames", "-z", range]).split("\0").filter(Boolean);
+    if (!raw.length)
+        throw new CompanionError(`There are no committed changes between ${baseRef} and HEAD to review.`, "no-changes");
+    if (raw.some((record) => /^:(?:160000 \d{6}|\d{6} 160000) /.test(record))) {
+        throw new CompanionError("The comparison contains submodule changes, which cannot be reviewed completely.", "git");
+    }
+    const diff = runGit(root, ["diff", "--binary", "--submodule=short", range], MAX_DIFF_BYTES + 1);
+    if (diff.tooLarge || Buffer.byteLength(diff.stdout) > MAX_DIFF_BYTES) {
+        throw new CompanionError(`The branch diff exceeds ${MAX_DIFF_BYTES / 1024} KiB. Review a smaller range with --base.`, "input-too-large");
+    }
+    if (diff.status !== 0)
+        throw new CompanionError(`git diff failed: ${diff.stderr.trim()}`, "git");
+    return {
+        baseRef,
+        content: escapeFormatControls([
+            section("Commit Log", gitOutput(root, ["log", "--oneline", "--decorate", range]).trim()),
+            section("Diff Stat", gitOutput(root, ["diff", "--stat", range]).trim()),
+            section("Branch Diff", diff.stdout)
+        ].join("\n"))
+    };
+}

@@ -1,0 +1,1 @@
+# 意図的に設定なし。`bun --config=<このファイル>` で、作業フォルダーの bunfig.toml（preload）を読ませない。

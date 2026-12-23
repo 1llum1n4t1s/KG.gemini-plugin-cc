@@ -1,0 +1,57 @@
+# 設計
+
+Claude Code から Google Antigravity CLI（`agy`）を読み取り専用で呼ぶ。画像生成（`imagine`）だけは別の経路で、画像の保存は `companion` が行う。`companion` が 1 回の前景実行を所有し、状態ファイル・常駐プロセス・hook は持たない。
+
+## 流れ
+
+1. 引数を解析し、受け付けないフラグはここで失敗にする。
+2. ワークスペースの agent 設定を検査する。
+3. 依頼文を組み立てる（review はコミット済みの差分、audit と task はファイル一覧と読み方の案内）。
+4. 作業ツリーを記録し、`agy` を stream-json で 1 回起動して stdin に依頼文を 1 行書く。
+5. イベントを集約し、ツール利用・終了状態・作業ツリーの差を判定する。
+
+モデルはシェルを使えず、ディレクトリの一覧も検索もできない（`agy` 1.5.32 で確認）。そのためファイル一覧を依頼文に含め、`read_file` で読ませる。一覧は 64KiB で打ち切って明記する。差分は 512KiB を超えると起動しない。
+
+## 読み取り専用の不変条件
+
+4 層すべてを保つ。
+
+- **A: deny 設定。** `config/read-only-settings.json` で書き込み・コマンド・URL・MCP を拒否する。
+- **B: 起動前検査。** `agy` の cwd から git ルートまでの各ディレクトリに `.agents/hooks.json`・`.agents/mcp_config.json`・`.agents/plugins/<ディレクトリ>`・`.gemini/config.json` があれば起動しない。
+- **C: ツールの許可リスト。** `view_file`・`read_file`・`list_dir`・`grep_search`・`find_by_name`・`finish`・`search_web` 以外が使われたら未完了にする。例外は deny 設定による拒否（ERROR で、文面に `Matches user-configured deny rule` を含む）だけで、実行されていないので記録にとどめる。それ以外の ERROR は途中まで実行された可能性があるので許可外にする。サブエージェント（`invoke_subagent`・`define_subagent`・step_type `subagent`）は中の操作を追えないため、状態にかかわらず未完了にする。許可した読み取りのパスは、ERROR（読めていない）を除き、DONE にならないまま終わったものもワークスペース外か調べる。
+- **D: 前後照合。** HEAD・index・git の config と hooks と `info/exclude`・追跡ファイルと ignore されていない未追跡ファイルの種別・サイズ・更新時刻を比べる。差があれば未完了にする。元には戻さない。
+
+読み取りを許す場所はワークスペース（git ルート、git 管理外は cwd）で、例外は `agy` が今回の会話用に作る `~/.gemini/antigravity-cli/brain/<sessionId>` だけである。他の会話の `brain` は外とみなす。sessionId が無いか、パスの 1 要素として使えないときは例外を設けない。
+
+## 画像生成（imagine）
+
+`agy` は画像生成を内蔵のサブエージェント `image-generator` に任せ、画像を `~/.gemini/antigravity-cli/brain/<sessionId>` の直下に保存する（1.5.32 で確認。画像モデルは `gemini-nano-banana-3` で、選ぶ手段は無い）。層 C のままでは必ず未完了になるため、`imagine` に限って次のように変える。review・audit・task の 4 層は変えない。
+
+- 層 A はそのまま使う。層 D もワークスペースに対して行い、差があれば画像を保存しない。
+- 層 C は `generate_image`・`wait`・`send_message`（サーバーの混雑などで失敗したとき、親が `image-generator` へ再試行を頼むのに使う。1.5.32 で確認）と、種類が `image-generator` だけの `invoke_subagent` を追加で許す。種類が分からないもの、他の種類が混ざるもの、`define_subagent` は許可外のままにする。
+- サブエージェントの中の操作は追えないので、cwd を空の一時ディレクトリにし、ワークスペースの場所もファイル一覧も渡さない。読み取りを許す場所もそこだけにする。層 B はその一時ディレクトリから、それを含む git ルートまでに対して行う。一時ディレクトリは終了時に消す。
+- 画像は `companion` が `--output` へコピーする。保存先は、リンクをたどった先がワークスペースの内側で `.git` の外にあることを起動前に確かめる。既存のファイルは上書きしない。
+- 画像かどうかは拡張子ではなく先頭のバイトで判定する（PNG・JPEG・WebP）。作り直しの途中の画像も残るため、応答がファイル名を挙げていればそれだけを保存する。
+- 完了の条件を満たさないときは保存せず、元の場所を `artifactDirectory` で示す。
+
+## 起動する実行ファイル
+
+- `agy` と `git` を PATH から探すときは、相対ディレクトリと、realpath がワークスペース（`.git` を持つ祖先、無ければ cwd）の内側になる項目を除く。そのため git 管理外のホームなどで実行すると、その下の PATH 項目も使わない。
+- Bun は作業フォルダーの `bunfig.toml` の `preload` をスクリプトより先に実行し、`--no-env-file` では止まらない。Bun で companion を起動するときは、同梱の `config/bunfig.toml` を `--config=<絶対パス>` で必ず指定する。
+
+git の比較は object 間だけを使う。作業ツリーと比較するコマンドは clean/process filter を実行するため使わない。
+
+## 完了の条件
+
+`agy` の status が `SUCCESS` で終了コード 0、かつ停止未確認・許可外ツール・ワークスペース外の読み取り・作業ツリーの変化が無いこと。imagine はさらに、画像を 1 枚以上保存できたこと。review と audit はさらに、構造化結果が有効で verdict が `incomplete` でないこと。それ以外は終了コード 1 で、有効な構造化結果があれば verdict を `incomplete` に書き換える。
+
+## 限界
+
+- ワークスペース外の読み取りは deny では防げず、事後に検出するだけである。読んだ内容はすでにモデルへ送られている。検出するのはツールのパス引数だけで、`search_web` に含まれた内容は検査しない。
+- ignore されたパスとワークスペース外への書き込みは、層 D では検出できない。
+- 層 B は git ルートより上と、利用者のホームにある `agy` の設定を調べない。git 管理外では cwd だけを調べる。
+- 層 D は実行中に利用者や別のプロセスが行った変更も区別せず、差として報告する。
+- git 管理外の task は作業ツリーを照合しない（`workspaceCheck: "skipped"`）。
+- `imagine` のサブエージェントが行った操作は検査しない。ワークスペース外の読み取りがあっても検出できない。
+- 層 B の検査と `agy` の起動の間に作られた設定は検出できない。
+- Windows では、`agy` が先に終了して子孫だけが残った場合、子孫を止められない（`turnStopUnconfirmed`）。companion 自体が強制終了された場合も `agy` は止まらないことがある。
