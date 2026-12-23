@@ -1,6 +1,6 @@
 {
   "name": "kg-gemini-plugin-cc",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "description": "Use the Google Antigravity CLI (agy) from Claude Code to review code, ask read-only questions, or generate images.",

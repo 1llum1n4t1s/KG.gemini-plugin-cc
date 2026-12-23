@@ -5,14 +5,14 @@
   },
   "metadata": {
     "description": "Gemini plugin to use in Claude Code for read-only code review, questions, and image generation through the Antigravity CLI.",
-    "version": "0.1.0"
+    "version": "1.0.0"
   },
   "plugins": [
     {
       "name": "gemini",
       "displayName": "Gemini Antigravity Companion",
       "description": "Use the Google Antigravity CLI (agy) from Claude Code to review code, ask read-only questions, or generate images.",
-      "version": "0.1.0",
+      "version": "1.0.0",
       "author": {
         "name": "Kagayoi"
       },
