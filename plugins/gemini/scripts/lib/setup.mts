@@ -4,6 +4,7 @@ import process from "node:process";
 import { findAgy, runOwned } from "./agy.mjs";
 import { CompanionError, parseCompanionArgs } from "./args.mjs";
 import { PLUGIN_ROOT } from "./paths.mjs";
+import { USAGE } from "./usage.mjs";
 
 interface SetupStatus {
   authenticated: boolean;
@@ -56,7 +57,8 @@ function renderSetup(status: SetupStatus): string {
 }
 
 export async function runSetup(argv: string[]): Promise<void> {
-  const { options, positionals } = parseCompanionArgs(argv, [], ["json"]);
+  const { options, positionals, help } = parseCompanionArgs(argv, [], ["json"]);
+  if (help) { console.log(USAGE); return; }
   const status: SetupStatus = { authenticated: false, binary: null, models: [], usage: null, detail: null, guidance: null, turnStopUnconfirmed: false };
   if (positionals.length) {
     const message = `Unknown setup argument: ${positionals[0]}`;

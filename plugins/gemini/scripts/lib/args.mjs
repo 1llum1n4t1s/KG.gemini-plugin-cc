@@ -18,12 +18,14 @@ const REPEATABLE = new Set(["image"]);
 /**
  * 最初の非オプション（未知のオプションを含む）が出た時点で解析を打ち切り、残りを丸ごと本文にする。
  * 本文中の `--write` などをフラグとして解釈しないため。
+ * 最後の引数が `--help` / `-h` のときだけ使い方の要求とみなす。後ろに文章が続けば本文のまま扱う。
  */
 function parseArgs(argv, valueOptions, booleanOptions) {
     const values = new Set(valueOptions);
     const booleans = new Set(booleanOptions);
     const options = {};
     const positionals = [];
+    let help = false;
     for (let index = 0; index < argv.length; index += 1) {
         const token = argv[index];
         if (token === "--") {
@@ -48,11 +50,12 @@ function parseArgs(argv, valueOptions, booleanOptions) {
                 index += 1;
         }
         else {
+            help = index === argv.length - 1 && (token === "--help" || token === "-h");
             positionals.push(...argv.slice(index));
             break;
         }
     }
-    return { options, positionals };
+    return { options, positionals, help };
 }
 function splitRawArgumentString(raw) {
     const tokens = [];

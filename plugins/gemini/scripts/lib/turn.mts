@@ -9,6 +9,7 @@ import { classifyTurn, TurnRecorder, WRITE_POLICY, type ToolPolicy } from "./eve
 import { JsonlFramer } from "./jsonl.mjs";
 import { brainDirectory, canonical, PLUGIN_ROOT, PROTECTED_DIRECTORIES } from "./paths.mjs";
 import type { TurnReport } from "./render.mjs";
+import { USAGE } from "./usage.mjs";
 import { compareSnapshots, splitChanges, takeSnapshot, type Snapshot, type WorkspaceChange } from "./workspace.mjs";
 
 export type Options = ParsedArgs["options"];
@@ -200,6 +201,7 @@ export async function runReported(argv: string[], valueOptions: string[], emptyR
   let options: Options = {};
   try {
     const parsed = parseCompanionArgs(argv, valueOptions, ["json", "wait", "fresh", "write", ...UNSUPPORTED_FLAGS]);
+    if (parsed.help) { console.log(USAGE); return; }
     options = parsed.options;
     rejectUnsupportedFlags(options, allowWrite);
     if (!await body(options, parsed.positionals)) process.exitCode = 1;

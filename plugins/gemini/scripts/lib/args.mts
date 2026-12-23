@@ -22,17 +22,21 @@ const REPEATABLE = new Set(["image"]);
 export interface ParsedArgs {
   options: Record<string, string | boolean | string[] | undefined>;
   positionals: string[];
+  /** 使い方の表示を求めている。 */
+  help: boolean;
 }
 
 /**
  * 最初の非オプション（未知のオプションを含む）が出た時点で解析を打ち切り、残りを丸ごと本文にする。
  * 本文中の `--write` などをフラグとして解釈しないため。
+ * 最後の引数が `--help` / `-h` のときだけ使い方の要求とみなす。後ろに文章が続けば本文のまま扱う。
  */
 function parseArgs(argv: string[], valueOptions: string[], booleanOptions: string[]): ParsedArgs {
   const values = new Set(valueOptions);
   const booleans = new Set(booleanOptions);
   const options: ParsedArgs["options"] = {};
   const positionals: string[] = [];
+  let help = false;
 
   for (let index = 0; index < argv.length; index += 1) {
     const token = argv[index]!;
@@ -54,11 +58,12 @@ function parseArgs(argv: string[], valueOptions: string[], booleanOptions: strin
       options[key] = REPEATABLE.has(key) ? [...(options[key] as string[] | undefined ?? []), value] : value;
       if (inline === undefined) index += 1;
     } else {
+      help = index === argv.length - 1 && (token === "--help" || token === "-h");
       positionals.push(...argv.slice(index));
       break;
     }
   }
-  return { options, positionals };
+  return { options, positionals, help };
 }
 
 function splitRawArgumentString(raw: string): string[] {

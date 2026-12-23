@@ -68,6 +68,8 @@ task   [--write] [--model <slug>] [--effort none|low|medium|high|xhigh|max] [--c
 imagine [--image <path>]... [--output <dir>] [--aspect <w:h>] [--model <slug>] [--cwd <dir>] [--prompt-file <path>] [--json] [-- description]
 ```
 
+Add `--help` as the last option of any command to print this usage without starting `agy`.
+
 All runs are in the foreground, and the model writes to the workspace only with `task --write`. For `imagine`, the companion itself copies the finished images into `--output`. `--background`, `--resume`, `--resume-last`, and `--stop-gate` are rejected, and so is `--write` for every other command.
 
 Exit code `0` means the run completed. `1` means it failed or is incomplete: do not treat the answer as approval. Use `--json` to see the reason (`status`, `stopReason`, `error`, `unexpectedTools`, `outsideReads`, `outsideWrites`, `approvalStops`, `workspaceChanges`, `parseError`). For `task --write`, `changedFiles` lists the edited files that git can see; an incomplete run does not revert them. For `imagine`, `images` lists the saved files, and `artifactDirectory` is where `agy` keeps the originals.

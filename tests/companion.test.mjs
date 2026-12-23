@@ -99,6 +99,29 @@ async function run(cwd, args, scenario = {}, extraEnv = {}) {
 }
 const promptOf = (record) => JSON.parse(record.stdin).message.content;
 const samePath = (left, right) => assert.equal(path.relative(left, right), "");
+describe("help", () => {
+    for (const command of ["setup", "review", "adversarial-review", "audit", "task", "imagine"]) {
+        test(`${command} --help prints the usage without starting agy`, async () => {
+            const outcome = await run(newDirectory("plain"), [command, "--json", "--help"]);
+            assert.equal(outcome.code, 0, outcome.stderr);
+            assert.match(outcome.stdout, /^Usage: gemini-companion/);
+            assert.equal(outcome.record, null);
+        });
+    }
+    for (const [args, help] of [
+        [["-h"], true], [["--write", "--background", "--help"], true], [["--model", "--", "--help"], true],
+        [["--", "--help"], false], [["--help", "me"], false], [["--help me"], false], [["fix", "--help"], false]
+    ]) {
+        test(`task ${JSON.stringify(args)} is ${help ? "a help request" : "a prompt"}`, async () => {
+            const outcome = await run(newDirectory("plain"), ["task", ...args], { events: [resultEvent()] });
+            assert.equal(outcome.stdout.startsWith("Usage:"), help, outcome.stdout + outcome.stderr);
+            if (help)
+                assert.equal(outcome.record, null);
+            else
+                assert.ok(promptOf(outcome.record).startsWith(args.filter((arg) => arg !== "--").join(" ")));
+        });
+    }
+});
 describe("launch and normal completion", () => {
     test("audit passes the read-only argv, embeds the file list, and prefers structured_output", async () => {
         const repo = newRepo();

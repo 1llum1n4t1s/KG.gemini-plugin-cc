@@ -7,6 +7,7 @@ import { CompanionError, parseCompanionArgs } from "./args.mjs";
 import { classifyTurn, TurnRecorder, WRITE_POLICY } from "./events.mjs";
 import { JsonlFramer } from "./jsonl.mjs";
 import { brainDirectory, canonical, PLUGIN_ROOT, PROTECTED_DIRECTORIES } from "./paths.mjs";
+import { USAGE } from "./usage.mjs";
 import { compareSnapshots, splitChanges, takeSnapshot } from "./workspace.mjs";
 // 解析はするが受け付けないフラグ。一覧から外すと本文扱いになり、黙って実行されるため。
 const UNSUPPORTED_FLAGS = ["background", "resume", "resume-last", "stop-gate"];
@@ -173,6 +174,10 @@ export async function runReported(argv, valueOptions, emptyResult, body, allowWr
     let options = {};
     try {
         const parsed = parseCompanionArgs(argv, valueOptions, ["json", "wait", "fresh", "write", ...UNSUPPORTED_FLAGS]);
+        if (parsed.help) {
+            console.log(USAGE);
+            return;
+        }
         options = parsed.options;
         rejectUnsupportedFlags(options, allowWrite);
         if (!await body(options, parsed.positionals))

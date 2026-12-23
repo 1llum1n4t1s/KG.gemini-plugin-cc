@@ -3,6 +3,7 @@ import process from "node:process";
 import { findAgy, runOwned } from "./agy.mjs";
 import { CompanionError, parseCompanionArgs } from "./args.mjs";
 import { PLUGIN_ROOT } from "./paths.mjs";
+import { USAGE } from "./usage.mjs";
 async function runAgyCommand(binary, args) {
     let stdout = "";
     const run = await runOwned(binary, args, { cwd: PLUGIN_ROOT, timeoutMs: 30_000, onStdout: (chunk) => { stdout += chunk; } });
@@ -49,7 +50,11 @@ function renderSetup(status) {
     return lines.join("\n");
 }
 export async function runSetup(argv) {
-    const { options, positionals } = parseCompanionArgs(argv, [], ["json"]);
+    const { options, positionals, help } = parseCompanionArgs(argv, [], ["json"]);
+    if (help) {
+        console.log(USAGE);
+        return;
+    }
     const status = { authenticated: false, binary: null, models: [], usage: null, detail: null, guidance: null, turnStopUnconfirmed: false };
     if (positionals.length) {
         const message = `Unknown setup argument: ${positionals[0]}`;

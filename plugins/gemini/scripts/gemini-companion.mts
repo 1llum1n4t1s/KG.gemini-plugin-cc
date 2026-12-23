@@ -10,17 +10,8 @@ import { diagnosticLines, renderReview } from "./lib/render.mjs";
 import { buildReviewPrompt, normalizeLanguageTag, readReviewResult } from "./lib/review.mjs";
 import { runSetup } from "./lib/setup.mjs";
 import { execute, isIncomplete, readTaskPrompt, resolveDirectory, runReported, type Execution, type Options, type Plan } from "./lib/turn.mjs";
+import { EFFORTS, USAGE } from "./lib/usage.mjs";
 import { accessGuidance, assertNoAgentConfig } from "./lib/workspace.mjs";
-
-const EFFORTS = ["none", "low", "medium", "high", "xhigh", "max"];
-const USAGE = `Usage: gemini-companion <command> [options]
-
-  setup  [--json]
-  review [--base <ref>] [--scope auto|branch] [--model <slug>] [--cwd <dir>] [--language <bcp47>] [--json] [-- focus]
-  adversarial-review  (same options as review)
-  audit  [--model <slug>] [--cwd <dir>] [--language <bcp47>] [--json] [-- focus]
-  task   [--write] [--model <slug>] [--effort ${EFFORTS.join("|")}] [--cwd <dir>] [--prompt-file <path>] [--json] [-- prompt]
-  imagine [--image <path>]... [--output <dir>] [--aspect <w:h>] [--model <slug>] [--cwd <dir>] [--prompt-file <path>] [--json] [-- description]`;
 
 type Command = "review" | "adversarial-review" | "audit" | "task";
 const REVIEW_KINDS = { review: "Review", "adversarial-review": "Adversarial Review", audit: "Audit" };
