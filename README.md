@@ -49,10 +49,10 @@ bun --config=<plugin>/config/bunfig.toml --no-env-file <plugin>/scripts/gemini-c
 
 ```text
 setup  [--json]
-review [--base <ref>] [--scope auto|branch] [--model <slug>] [--language <bcp47>] [--json] [-- focus]
-audit  [--model <slug>] [--language <bcp47>] [--json] [-- focus]
-task   [--model <slug>] [--effort none|low|medium|high|xhigh|max] [--prompt-file <path>] [--json] [-- prompt]
-imagine [--output <dir>] [--aspect <w:h>] [--model <slug>] [--prompt-file <path>] [--json] [-- description]
+review [--base <ref>] [--scope auto|branch] [--model <slug>] [--cwd <dir>] [--language <bcp47>] [--json] [-- focus]
+audit  [--model <slug>] [--cwd <dir>] [--language <bcp47>] [--json] [-- focus]
+task   [--model <slug>] [--effort none|low|medium|high|xhigh|max] [--cwd <dir>] [--prompt-file <path>] [--json] [-- prompt]
+imagine [--output <dir>] [--aspect <w:h>] [--model <slug>] [--cwd <dir>] [--prompt-file <path>] [--json] [-- description]
 ```
 
 All runs are in the foreground, and the model never writes to the workspace. For `imagine`, the companion itself copies the finished images into `--output`. `--write`, `--background`, `--resume`, `--resume-last`, and `--stop-gate` are rejected.
