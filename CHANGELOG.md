@@ -2,6 +2,8 @@
 
 ## 未リリース
 
+## [1.1.0] — 2027-01-01
+
 - Toolport などの MCP クライアントから使える MCP サーバー（`scripts/gemini-mcp.mjs`）を追加しました。`review`・`adversarial_review`・`audit`・`rescue`・`imagine`・`setup` を呼べます。
 - 起動前の検査と `task --write` の保護に、`agy` の設定フォルダーの別名（`.agent`・`_agents`・`_agent`）と `plugins.json` を加えました。
 - companion が強制終了されても、`agy` が動き続けないようにしました。
