@@ -175,8 +175,8 @@ describe("launch and normal completion", () => {
         assert.ok(promptOf(outcome.record).startsWith("Find the bug. --write\n"));
         const report = outcome.json();
         assert.equal(report.finalMessage, "No bug.");
-        assert.deepEqual(Object.keys(report).sort(), ["agyStatus", "approvalStops", "changedFiles", "error", "finalMessage", "model", "outsideReads", "outsideWrites", "permissionDenials", "sessionId",
-            "status", "stderr", "stopReason", "turnStopUnconfirmed", "unexpectedTools", "unlistedWrites", "usage", "workspaceChanges", "workspaceCheck"]);
+        assert.deepEqual(Object.keys(report).sort(), ["agyStatus", "approvalStops", "changedFiles", "error", "fileList", "finalMessage", "model", "outsideReads", "outsideWrites", "permissionDenials", "sessionId",
+            "status", "stderr", "stopReason", "turnStopUnconfirmed", "unexpectedTools", "unlistedWrites", "usage", "workspaceChangeCount", "workspaceChanges", "workspaceCheck"]);
     });
     test("task outside git skips the workspace check and the file list", async () => {
         const directory = newDirectory("plain");
@@ -276,6 +276,66 @@ describe("incomplete runs exit 1", () => {
         assert.equal(invalid.code, 1);
         assert.ok(invalid.json().parseError);
         assert.equal(invalid.json().reviewText, "{\"verdict\":\"approve\"}");
+    });
+    test("the reason agy gave on stderr is shown and classified", async () => {
+        const repo = newRepo();
+        const cases = [
+            [{ stderr: "\u001b[31mError: not signed in; run agy login\u001b[0m\n", exitCode: 1 }, "not-authenticated", /Error: not signed in; run agy login\n[^\n]*Sign in to agy/],
+            [{ stderr: "noise\nAGY_ERROR: {\"status\":\"RESOURCE_EXHAUSTED\"}\ntrailer\n", exitCode: 3 }, "quota-exhausted", /AGY_ERROR: [^\n]*RESOURCE_EXHAUSTED/],
+            [{ events: [resultEvent({ status: "ERROR", error: { message: "You have exhausted your quota on this model." } })], exitCode: 3 }, "quota-exhausted", /exhausted your quota/],
+            [{ stderr: "[agy] print timeout after 3s\n", exitCode: 3 }, "timeout", /time limit/],
+            [{ events: [resultEvent({ status: "ERROR" })], stderr: "[agy] print timeout after 3s\n", exitCode: 3 }, "timeout", /time limit/],
+            [{ events: [resultEvent({ finished_reason: "print_timeout" })] }, "timeout", /time limit/],
+            [{ events: [resultEvent({ finished_reason: "error" })] }, "agy-error", /before the answer was complete \(error\)/],
+            [{ events: [resultEvent({ status: "ERROR", error: "model overloaded (503)" })], stderr: "not signed in to MCP server x with the current account\n", exitCode: 1 }, "agy-error", /model overloaded/],
+            [{ stderr: "unknown flag: --settings\n", exitCode: 2 }, "no-result", /exit code 2\)\.\nunknown flag: --settings/]
+        ];
+        for (const [scenario, classification, message] of cases) {
+            const json = await run(repo, ["task", "--json", "x"], scenario);
+            assert.equal(json.code, 1);
+            assert.equal(json.json().error.classification, classification, json.stdout);
+            assert.match((await run(repo, ["task", "x"], scenario)).stderr, message);
+        }
+        const answered = await run(repo, ["task", "x"], { events: [resultEvent({ response: "You have exhausted your quota: explained" })], stderr: "warning: quota exceeded soon\n" });
+        assert.equal(answered.code, 0, answered.stderr);
+    });
+    test("an empty answer falls back to the streamed text and is otherwise a failure", async () => {
+        const repo = newRepo();
+        const empty = await run(repo, ["task", "--json", "x"], { events: [resultEvent({ response: "" })] });
+        assert.equal(empty.code, 1);
+        assert.deepEqual([empty.json().status, empty.json().error.classification], ["failed", "empty-response"]);
+        const delta = { event: "step_update", step_update: { step_index: 1, step_type: "agent_response", state: "DONE", text_delta: "streamed" } };
+        const streamed = await run(repo, ["task", "x"], { events: [delta, resultEvent({ response: "" })] });
+        assert.deepEqual([streamed.code, streamed.stdout.trim()], [0, "streamed"]);
+        const edited = await run(repo, ["task", "--write", "--json", "x"], { events: [resultEvent({ response: "" })], writeFiles: [path.join(repo, "new.txt")] });
+        assert.equal(edited.code, 0, edited.stdout);
+    });
+    test("a finished file read whose path is not reported", async () => {
+        const outcome = await run(newRepo(), ["task", "--json", "x"], { events: [toolEvent("read_file", "DONE", { Renamed: "C:/x" }), resultEvent()] });
+        assert.equal(outcome.code, 1);
+        assert.deepEqual(outcome.json().unexpectedTools, ["read_file"]);
+    });
+    test("a killed companion does not leave agy running", async () => {
+        const repo = newRepo();
+        const directory = newDirectory("killed");
+        const pidFile = path.join(directory, "pid");
+        const scenarioFile = path.join(directory, "scenario.json");
+        fs.writeFileSync(scenarioFile, JSON.stringify({ hangPidFile: pidFile }));
+        const child = spawn(process.execPath, ["--no-env-file", companion, "task", "x"], {
+            cwd: repo, env: { ...env, AGY_BIN: fakeAgy, FAKE_AGY_SCENARIO: scenarioFile, FAKE_AGY_RECORD: path.join(directory, "record.json") }, stdio: "ignore", windowsHide: true
+        });
+        const wait = async (ready) => { for (let attempt = 0; attempt < 100 && !ready(); attempt += 1)
+            await new Promise((resolve) => setTimeout(resolve, 100)); return ready(); };
+        assert.ok(await wait(() => fs.existsSync(pidFile) && fs.readFileSync(pidFile, "utf8") !== ""));
+        const pid = Number(fs.readFileSync(pidFile, "utf8"));
+        child.kill("SIGKILL");
+        assert.ok(await wait(() => { try {
+            process.kill(pid, 0);
+            return false;
+        }
+        catch {
+            return true;
+        } }), "agy's child is still running");
     });
     test("the time limit stops the whole process tree", async () => {
         const repo = newRepo();
@@ -392,7 +452,7 @@ describe("imagine", () => {
         const events = [subagent("image-generator"), resultEvent()];
         const empty = await run(repo, ["imagine", "--json", "x"], { events }, homeEnv);
         assert.equal(empty.code, 1);
-        assert.equal(empty.json().error.classification, "no-image");
+        assert.deepEqual([empty.json().status, empty.json().error.classification, empty.json().unsavedPaths], ["failed", "no-image", []]);
         const task = await run(repo, ["task", "--json", "x"], { events: [toolEvent("generate_image", "DONE"), toolEvent("send_message", "DONE"), ...events] }, homeEnv);
         assert.equal(task.code, 1);
         assert.deepEqual(task.json().unexpectedTools.sort(), ["generate_image", "invoke_subagent", "send_message"]);
@@ -405,11 +465,14 @@ describe("imagine", () => {
         const outcome = await run(directory, ["imagine", "--json", "--output", "art", "x"], scenario, { ...homeEnv, GIT_CEILING_DIRECTORIES: temp });
         assert.equal(outcome.code, 1, outcome.stdout + outcome.stderr);
         const report = outcome.json();
-        assert.deepEqual([report.error.classification, report.images], ["save-failed", []]);
+        assert.deepEqual([report.status, report.error.classification, report.images, report.unsavedPaths.map((file) => path.basename(file))], ["failed", "save-failed", [], ["a.jpg"]]);
         samePath(report.artifactDirectory, brain);
         const output = newDirectory("output");
         assert.throws(() => saveImages([image, path.join(brain, "missing.jpg")].map((file) => ({ file, mimeType: "image/jpeg" })), output));
         assert.deepEqual(fs.readdirSync(output), []);
+        write(output, "missing.jpg", "the user's file");
+        assert.throws(() => saveImages([{ file: path.join(brain, "missing.jpg"), mimeType: "image/jpeg" }], output));
+        assert.deepEqual(fs.readdirSync(output), ["missing.jpg"]);
     });
     test("an agy inside the --cwd workspace is not executed", async () => {
         const repo = newRepo();
@@ -457,7 +520,7 @@ describe("task --write", () => {
         const outcome = await run(cwd, args, { events, writeFiles: [path.join(cwd, "sum.ts"), path.join(cwd, "new.ts")] });
         assert.equal(outcome.code, 0, outcome.stdout + outcome.stderr);
         const { deny } = JSON.parse(outcome.record.args[outcome.record.args.indexOf("--settings") + 1]).permissions;
-        assert.deepEqual(deny, ["command(*)", "read_url(*)", "execute_url(*)", "mcp(*)", ...[".git", ".agents", ".gemini"].map((name) => `write_file(${path.join(cwd, name)})`)]);
+        assert.deepEqual(deny, ["command(*)", "read_url(*)", "execute_url(*)", "mcp(*)", ...[".git", ".agents", ".agent", "_agents", "_agent", ".gemini"].map((name) => `write_file(${path.join(cwd, name)})`)]);
         assert.match(promptOf(outcome.record), /You may create and edit files/);
         const report = outcome.json();
         assert.deepEqual(report.changedFiles, [{ path: "src/sum.ts", change: "modified" }, { path: "src/new.ts", change: "added" }]);
@@ -484,6 +547,7 @@ describe("task --write", () => {
             [toolEvent("write_file", "DONE", { Path: path.join(repo, "linked", "x.txt") }), "outsideWrites"],
             [toolEvent("write_file", "DONE", { Path: `${repo}${path.sep}sub${path.sep}.git.${path.sep}config` }), "outsideWrites"],
             [toolEvent("write_file", "DONE", { TargetFile: outside }), "unexpectedTools"],
+            [toolEvent("write_file", "DONE", { Path: path.join(repo, "sub", "_agents", "hooks.json") }), "outsideWrites"],
             [toolEvent("run_command", "DONE"), "unexpectedTools"]
         ];
         fs.symlinkSync(path.dirname(outside), path.join(repo, "linked"), "junction");
@@ -552,7 +616,8 @@ describe("refusals before launch", () => {
         assert.equal(text.record, null);
     });
     test("agent configuration in the workspace", async () => {
-        for (const name of [".agents/hooks.json", ".agents/mcp_config.json", ".agents/plugins/x/plugin.json", ".gemini/config.json"]) {
+        for (const name of [".agents/hooks.json", ".agents/mcp_config.json", ".agents/plugins/x/plugin.json", ".gemini/config.json",
+            ".agents/plugins.json", ".agent/hooks.json", "_agents/mcp_config.json", "_agent/plugins/x/plugin.json"]) {
             const repo = newRepo();
             write(repo, name, "{}\n");
             await refused(repo, ["task", "--json", "x"], "workspace-agent-config");
@@ -581,6 +646,44 @@ describe("refusals before launch", () => {
             assert.match(outcome.stderr, /Missing value|Unknown setup argument/);
         }
     });
+    test("a truncated file list is reported, and deleted files are not listed", async () => {
+        const repo = newRepo();
+        fs.mkdirSync(path.join(repo, "many"));
+        for (let index = 0; index < 700; index += 1)
+            fs.writeFileSync(path.join(repo, "many", `${"n".repeat(100)}${index}.txt`), "");
+        fs.rmSync(path.join(repo, "src", "sum.ts"));
+        const outcome = await run(repo, ["task", "--json", "x"], { events: [resultEvent()] });
+        assert.equal(outcome.code, 0, outcome.stdout);
+        const { fileList } = outcome.json();
+        assert.equal(fileList.total, 701);
+        assert.ok(fileList.shown < 701);
+        assert.ok(!promptOf(outcome.record).includes("sum.ts"));
+        assert.match((await run(repo, ["task", "x"], { events: [resultEvent()] })).stderr, /only \d+ of 701 file names/);
+    });
+    test("the review ignores git settings and variables that would change or run something", async () => {
+        const repo = newRepo();
+        const other = newRepo();
+        git(repo, "checkout", "-q", "-b", "feature");
+        write(repo, "src/sum.ts", "export const sum = 2;\n");
+        fs.writeFileSync(path.join(repo, "data.bin"), Buffer.alloc(900 * 1024, "\0abcdefg1234567"));
+        for (let offset = 0, data = fs.readFileSync(path.join(repo, "data.bin")); offset < data.length; offset += 4) {
+            data.writeUInt32LE((offset * 2654435761) >>> 0, offset);
+            if (offset + 8 > data.length)
+                fs.writeFileSync(path.join(repo, "data.bin"), data);
+        }
+        write(repo, ".gitattributes", "*.ts diff=planted\n");
+        git(repo, "add", "-A");
+        git(repo, "commit", "-q", "-m", "change");
+        const marker = path.join(newDirectory("marker"), "ran").replaceAll("\\", "/");
+        for (const [key, value] of [["diff.external", `touch '${marker}'`], ["diff.planted.textconv", `touch '${marker}'; cat`], ["core.fsmonitor", `touch '${marker}'`], ["color.diff", "always"]])
+            git(repo, "config", key, value);
+        const outcome = await run(repo, ["review", "--json"], { events: recorded(repo) }, { GIT_DIR: path.join(other, ".git"), GIT_WORK_TREE: other });
+        assert.equal(outcome.code, 0, outcome.stdout + outcome.stderr);
+        const prompt = promptOf(outcome.record);
+        assert.ok(prompt.includes("\n+export const sum = 2;") && !prompt.includes("\u001b"));
+        assert.match(prompt, /Binary files .*data\.bin differ/);
+        assert.equal(fs.existsSync(marker), false);
+    });
     test("a regular file named .agents/plugins does not block the launch", async () => {
         const repo = newRepo();
         write(repo, ".agents/plugins", "not a directory\n");
@@ -598,6 +701,13 @@ describe("refusals before launch", () => {
         await refused(repo, ["review", "--json", "--scope", "working-tree"], "unsupported-option");
         write(repo, "uncommitted.ts", "1\n");
         await refused(repo, ["review", "--json"], "no-changes");
+        git(repo, "switch", "-q", "-c", "submodule");
+        write(repo, ".gitmodules", "[submodule \"dep\"]\n\tpath = dep\n\turl = ./dep\n\tignore = all\n");
+        git(repo, "add", ".gitmodules");
+        git(repo, "update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,dep");
+        git(repo, "commit", "-q", "-m", "submodule");
+        await refused(repo, ["review", "--base", "main", "--json"], "git");
+        git(repo, "switch", "-q", "main");
         git(repo, "checkout", "-q", "-b", "feature");
         write(repo, "big.txt", `${"x".repeat(99)}\n`.repeat(6000));
         git(repo, "add", "big.txt");

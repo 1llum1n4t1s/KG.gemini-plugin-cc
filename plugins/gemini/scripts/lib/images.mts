@@ -14,6 +14,7 @@ export interface SavedImage {
 
 /** 保存先のディレクトリを決める。リンクをたどった先がワークスペースの外や .git の中なら失敗にする。 */
 export function resolveOutputDirectory(value: string | undefined, cwd: string, workspace: string): string {
+  if (value !== undefined && !value.trim()) throw new CompanionError("--output must not be empty.", "invalid-arguments");
   const directory = path.resolve(cwd, value ?? DEFAULT_OUTPUT);
   if (/\.(png|jpe?g|webp|gif)$/i.test(directory)) {
     throw new CompanionError("--output takes a directory, not an image file name.", "invalid-arguments");
@@ -92,13 +93,27 @@ export function findGeneratedImages(directory: string, response: string): { file
 
 function copyWithoutOverwrite(file: string, directory: string): string {
   const { name, ext } = path.parse(file);
+  const content = fs.readFileSync(file);
   for (let attempt = 0; ; attempt += 1) {
     const target = path.join(directory, attempt ? `${name}-${attempt}${ext}` : `${name}${ext}`);
+    let descriptor: number;
     try {
-      fs.copyFileSync(file, target, fs.constants.COPYFILE_EXCL);
+      descriptor = fs.openSync(target, "wx");
+    } catch (error) {
+      if (fs.lstatSync(target, { throwIfNoEntry: false })) continue;
+      throw error;
+    }
+    try {
+      try {
+        fs.writeFileSync(descriptor, content);
+      } finally {
+        fs.closeSync(descriptor);
+      }
       return target;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      // ここへ来るのは今回 target を作れたときだけなので、書きかけを消しても既存のファイルには触れない。
+      fs.rmSync(target, { force: true });
+      throw error;
     }
   }
 }
@@ -106,6 +121,8 @@ function copyWithoutOverwrite(file: string, directory: string): string {
 /** 既存のファイルは上書きせず、同名なら連番を付ける。途中で失敗したら、今回コピーした分を消す。 */
 export function saveImages(images: { file: string; mimeType: string }[], directory: string): SavedImage[] {
   fs.mkdirSync(directory, { recursive: true });
+  // 起動前に確かめた場所が、実行中にリンクへ替わっていないか確かめる。
+  if (path.relative(canonical(directory), directory) !== "") throw new Error("the output directory was replaced by a link");
   const saved: SavedImage[] = [];
   try {
     for (const { file, mimeType } of images) saved.push({ path: copyWithoutOverwrite(file, directory), mimeType });

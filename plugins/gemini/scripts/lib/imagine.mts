@@ -48,29 +48,39 @@ async function prepare(options: Options, positionals: string[]) {
   return { workspace, gitRoot, output, description, aspect, references };
 }
 
-/** 完了した実行の画像だけを保存する。保存できなければ理由を report.error に入れる。 */
-function collectImages({ report, text }: Execution, artifactDirectory: string | null, output: string): SavedImage[] {
-  if (isIncomplete(report)) return [];
-  const generated = artifactDirectory ? findGeneratedImages(artifactDirectory, text) : [];
-  if (!generated.length) {
-    report.error = { message: "agy finished without generating an image.", classification: "no-image", exitCode: null };
-    return [];
-  }
-  try {
-    return saveImages(generated, output);
-  } catch (error) {
-    report.error = { message: `The images could not be saved to ${output}: ${(error as Error).message}`, classification: "save-failed", exitCode: null };
-    return [];
-  }
+interface Collected {
+  images: SavedImage[];
+  /** 生成されたが保存していない画像の、元の場所。 */
+  unsavedPaths: string[];
 }
 
-function printText({ report, text }: Execution, images: SavedImage[], artifactDirectory: string | null): void {
+/** 完了した実行の画像だけを保存する。保存できなければ失敗にして、理由を report.error に入れる。 */
+function collectImages({ report, text }: Execution, artifactDirectory: string | null, output: string): Collected {
+  const incomplete = isIncomplete(report);
+  const fail = (message: string, classification: string) => {
+    if (incomplete) return;
+    report.status = "failed";
+    report.error = { message, classification, exitCode: null };
+  };
+  let unsavedPaths: string[] = [];
+  try {
+    const generated = artifactDirectory ? findGeneratedImages(artifactDirectory, text) : [];
+    unsavedPaths = generated.map((image) => image.file);
+    if (!generated.length) fail("agy finished without generating an image.", "no-image");
+    else if (!incomplete) return { images: saveImages(generated, output), unsavedPaths: [] };
+  } catch (error) {
+    fail(`The images could not be saved to ${output}: ${(error as Error).message}`, "save-failed");
+  }
+  return { images: [], unsavedPaths };
+}
+
+function printText({ report, text }: Execution, { images, unsavedPaths }: Collected, artifactDirectory: string | null): void {
   if (images.length) console.log(["Saved images:", ...images.map((image) => `- ${image.path}`)].join("\n"));
   else {
     console.log("No image was saved.");
     if (text) console.log(text);
-    if (report.status === "completed" && report.error) console.error(report.error.message);
-    if (artifactDirectory) console.error(`Any generated files are in ${artifactDirectory}`);
+    if (unsavedPaths.length) console.error(["Generated but not saved (copy these instead of generating again):", ...unsavedPaths.map((file) => `- ${file}`)].join("\n"));
+    else if (artifactDirectory) console.error(`Any generated files are in ${artifactDirectory}`);
   }
   for (const line of diagnosticLines(report)) console.error(line);
 }
@@ -84,7 +94,7 @@ function removeScratch(scratch: string): void {
 }
 
 export function runImagine(argv: string[]): Promise<void> {
-  const emptyResult = { finalMessage: "", images: [], artifactDirectory: null };
+  const emptyResult = { finalMessage: "", images: [], unsavedPaths: [], artifactDirectory: null };
   return runReported(argv, ["model", "effort", "cwd", "prompt-file", "output", "aspect", "image"], emptyResult, async (options, positionals) => {
     const { output, description, aspect, references, ...target } = await prepare(options, positionals);
     // サブエージェントの中の操作は追えないので、ワークスペースではなく空のディレクトリで動かす。
@@ -94,10 +104,10 @@ export function runImagine(argv: string[]): Promise<void> {
       const prompt = imaginePrompt(description, aspect, references, scratch);
       const execution = await execute(options, { ...target, prompt, cwd: scratch, readRoot: scratch, policy: IMAGINE_POLICY });
       const artifactDirectory = brainDirectory(execution.report.sessionId);
-      const images = collectImages(execution, artifactDirectory, output);
-      if (options.json) console.log(JSON.stringify({ ...execution.report, finalMessage: execution.text, images, artifactDirectory }, null, 2));
-      else printText(execution, images, artifactDirectory);
-      return images.length > 0;
+      const collected = collectImages(execution, artifactDirectory, output);
+      if (options.json) console.log(JSON.stringify({ ...execution.report, finalMessage: execution.text, ...collected, artifactDirectory }, null, 2));
+      else printText(execution, collected, artifactDirectory);
+      return collected.images.length > 0;
     } finally {
       removeScratch(scratch);
     }

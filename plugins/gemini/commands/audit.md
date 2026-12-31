@@ -41,4 +41,4 @@ bun --config=<safely-quoted-path-to-config/bunfig.toml> --no-env-file <safely-qu
 Never run the companion with Bun without that `--config=` flag: Bun would otherwise run `preload` scripts from a `bunfig.toml` in the repository under audit.
 
 - Give the `Bash` call a timeout of at least 600000 ms.
-- Return completed stdout faithfully. Report failure or timeout without claiming completion.
+- Return completed stdout faithfully, and also return the diagnostic lines from stderr (for example why a run is incomplete, or that the file list was truncated). Report failure or timeout without claiming completion.

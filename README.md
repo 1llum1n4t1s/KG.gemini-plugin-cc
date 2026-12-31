@@ -6,9 +6,9 @@ This project is derived from [openai/codex-plugin-cc](https://github.com/openai/
 
 ## Requirements
 
-- The Antigravity CLI (`agy`), installed and signed in. The plugin was written against `agy` 1.5.32.
+- The Antigravity CLI (`agy`), installed and signed in. The plugin was written against `agy` 1.5.32 to 1.6.3.
 - Bun 1.5.0 or later.
-- `git`.
+- `git` 2.45 or later.
 
 ## Install
 
@@ -72,14 +72,28 @@ Add `--help` as the last option of any command to print this usage without start
 
 All runs are in the foreground, and the model writes to the workspace only with `task --write`. For `imagine`, the companion itself copies the finished images into `--output`. `--background`, `--resume`, `--resume-last`, and `--stop-gate` are rejected, and so is `--write` for every other command.
 
-Exit code `0` means the run completed. `1` means it failed or is incomplete: do not treat the answer as approval. Use `--json` to see the reason (`status`, `stopReason`, `error`, `unexpectedTools`, `outsideReads`, `outsideWrites`, `approvalStops`, `workspaceChanges`, `parseError`). For `task --write`, `changedFiles` lists the edited files that git can see; an incomplete run does not revert them. For `imagine`, `images` lists the saved files, and `artifactDirectory` is where `agy` keeps the originals.
+Exit code `0` means the run completed. `1` means it failed or is incomplete: do not treat the answer as approval. Use `--json` to see the reason (`status`, `stopReason`, `error`, `unexpectedTools`, `outsideReads`, `outsideWrites`, `approvalStops`, `workspaceChanges`, `workspaceCheck`, `turnStopUnconfirmed`, `parseError`). For `task --write`, `changedFiles` lists the edited files that git can see; an incomplete run does not revert them. For `imagine`, `images` lists the saved files, `unsavedPaths` lists generated files that were not saved, and `artifactDirectory` is where `agy` keeps the originals.
+
+## MCP server
+
+`scripts/gemini-mcp.mjs` is a stdio MCP server for other clients, such as an MCP gateway. It offers `review`, `adversarial_review`, `audit`, `rescue`, `imagine`, and `setup`, and runs the companion once per call with the same protection and exit rules. Every tool takes `cwd`, an absolute path.
+
+```json
+{
+  "command": "bun",
+  "args": ["--config=<plugin>/config/bunfig.toml", "--no-env-file", "<plugin>/scripts/gemini-mcp.mjs"]
+}
+```
+
+A run can take several minutes, so set the client's tool timeout to 600 seconds or more. The server stops a run after 590 seconds by default. Cancelling a call or closing the connection also stops `agy`.
 
 ## Environment variables
 
 | Variable | Meaning |
 | --- | --- |
-| `AGY_BIN` | Absolute path of the `agy` executable. |
+| `AGY_BIN` | Absolute path of the `agy` executable (an `.exe` file on Windows). |
 | `GEMINI_PLUGIN_TIMEOUT_SECONDS` | Time limit for one run. Default: 1800. |
+| `GEMINI_MCP_TIMEOUT_SECONDS` | Time limit for one MCP tool call. Default: 590. |
 
 ## Read-only protection and its limits
 

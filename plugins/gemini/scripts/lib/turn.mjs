@@ -90,6 +90,7 @@ export async function execute(options, plan) {
     framer.flush();
     let workspaceCheck = "skipped";
     let workspaceChanges = [];
+    let workspaceChangeCount = 0;
     let changedFiles = [];
     if (before) {
         try {
@@ -98,6 +99,7 @@ export async function execute(options, plan) {
                 ({ changed: changedFiles, unexpected: workspaceChanges } = splitChanges(before, after, plan.gitRoot, plan.cwd));
             else
                 workspaceChanges = compareSnapshots(before, after);
+            workspaceChangeCount = workspaceChanges.length;
             workspaceChanges = workspaceChanges.slice(0, MAX_CHANGES);
             workspaceCheck = "checked";
         }
@@ -111,7 +113,7 @@ export async function execute(options, plan) {
     const listed = new Set(changedFiles.map((item) => canonical(path.join(plan.gitRoot, item.path))));
     const outcome = classifyTurn(run, recorder.result);
     return {
-        text: recorder.result?.response ?? recorder.partialText(),
+        text: recorder.result?.response?.trim() ? recorder.result.response : recorder.partialText(),
         structured: recorder.result?.structured_output,
         report: {
             status: outcome.status,
@@ -120,12 +122,14 @@ export async function execute(options, plan) {
             ...tools,
             workspaceCheck,
             workspaceChanges,
+            workspaceChangeCount,
+            fileList: plan.fileList ?? null,
             changedFiles,
             unlistedWrites: reportedWrites.filter((file) => !listed.has(file)),
             stopReason: outcome.stopReason,
             agyStatus: recorder.result?.status ?? null,
             usage: recorder.result?.usage ?? null,
-            error: outcome.classification ? { message: outcome.message, classification: outcome.classification, exitCode: run.exitCode } : null,
+            error: outcome.classification ? { message: outcome.message, classification: outcome.classification, exitCode: run.exitCode, ...(outcome.guidance ? { guidance: outcome.guidance } : {}) } : null,
             turnStopUnconfirmed: run.turnStopUnconfirmed,
             stderr: run.stderr
         }
@@ -151,6 +155,8 @@ function failedReport(options, emptyResult, error) {
         approvalStops: [],
         workspaceCheck: "skipped",
         workspaceChanges: [],
+        workspaceChangeCount: 0,
+        fileList: null,
         changedFiles: [],
         unlistedWrites: [],
         stopReason: null,

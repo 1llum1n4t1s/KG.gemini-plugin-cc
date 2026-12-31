@@ -9,6 +9,7 @@ import { USAGE } from "./usage.mjs";
 interface SetupStatus {
   authenticated: boolean;
   binary: string | null;
+  version: string | null;
   models: { id: string; name: string }[];
   usage: string | null;
   detail: string | null;
@@ -16,17 +17,27 @@ interface SetupStatus {
   turnStopUnconfirmed: boolean;
 }
 
+class SetupInterrupted extends Error {
+  constructor(readonly turnStopUnconfirmed: boolean) {
+    super("interrupted");
+  }
+}
+
 async function runAgyCommand(binary: string, args: string[]) {
   let stdout = "";
   const run = await runOwned(binary, args, { cwd: PLUGIN_ROOT, timeoutMs: 30_000, onStdout: (chunk) => { stdout += chunk; } });
-  const problem = run.spawnError?.message ?? (run.timedOut ? "timed out" : run.interrupted ? "interrupted" : null);
+  // 停止の合図は一度しか来ないので、次のコマンドへ進まずここで打ち切る。
+  if (run.interrupted) throw new SetupInterrupted(run.turnStopUnconfirmed);
+  const problem = run.spawnError?.message ?? (run.timedOut ? "timed out" : null);
   return { ...run, stdout, problem, ok: !problem && run.exitCode === 0 };
 }
 
 async function checkAgy(status: SetupStatus): Promise<void> {
   status.binary = findAgy(process.env, [process.cwd()]);
+  const version = await runAgyCommand(status.binary, ["--version"]);
+  if (version.ok) status.version = version.stdout.trim().split(/\r?\n/)[0] || null;
   const login = await runAgyCommand(status.binary, ["login", "--status"]);
-  status.turnStopUnconfirmed = login.turnStopUnconfirmed;
+  status.turnStopUnconfirmed = version.turnStopUnconfirmed || login.turnStopUnconfirmed;
   status.authenticated = login.ok;
   if (!login.ok) {
     status.detail = login.problem ?? ((login.stdout + login.stderr).trim() || `agy login --status exited with ${login.exitCode}`);
@@ -47,7 +58,7 @@ async function checkAgy(status: SetupStatus): Promise<void> {
 
 function renderSetup(status: SetupStatus): string {
   const lines = [status.authenticated ? "agy is installed and signed in." : `agy setup is not complete: ${status.detail}`];
-  if (status.binary) lines.push(`Executable: ${status.binary}`);
+  if (status.binary) lines.push(`Executable: ${status.binary}${status.version ? ` (version ${status.version})` : ""}`);
   if (status.models.length) lines.push("", "Models:", ...status.models.map((model) => `- ${model.id}: ${model.name}`));
   if (status.usage) lines.push("", "Usage:", status.usage);
   if (status.authenticated && status.detail) lines.push("", status.detail);
@@ -59,7 +70,7 @@ function renderSetup(status: SetupStatus): string {
 export async function runSetup(argv: string[]): Promise<void> {
   const { options, positionals, help } = parseCompanionArgs(argv, [], ["json"]);
   if (help) { console.log(USAGE); return; }
-  const status: SetupStatus = { authenticated: false, binary: null, models: [], usage: null, detail: null, guidance: null, turnStopUnconfirmed: false };
+  const status: SetupStatus = { authenticated: false, binary: null, version: null, models: [], usage: null, detail: null, guidance: null, turnStopUnconfirmed: false };
   if (positionals.length) {
     const message = `Unknown setup argument: ${positionals[0]}`;
     // setup に本文は無いので、未知の引数より後ろにある --json も指定とみなす。
@@ -72,6 +83,10 @@ export async function runSetup(argv: string[]): Promise<void> {
     await checkAgy(status);
   } catch (error) {
     status.detail = (error as Error).message;
+    if (error instanceof SetupInterrupted) {
+      status.authenticated = false;
+      status.turnStopUnconfirmed ||= error.turnStopUnconfirmed;
+    }
     status.guidance = error instanceof CompanionError ? error.guidance ?? null : null;
   }
   console.log(options.json ? JSON.stringify(status, null, 2) : renderSetup(status));

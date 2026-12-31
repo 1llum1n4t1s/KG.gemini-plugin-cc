@@ -4,17 +4,20 @@ import fs from "node:fs";
 import path from "node:path";
 import { CompanionError } from "./args.mjs";
 import { escapeFormatControls, findGitRoot, gitOutput, runGit } from "./git.mjs";
-import { hasProtectedDirectory, isInside, PROTECTED_DIRECTORIES } from "./paths.mjs";
+import { AGENT_DIRECTORIES, hasProtectedDirectory, isInside, PROTECTED_DIRECTORIES } from "./paths.mjs";
 const MAX_LISTING_BYTES = 64 * 1024;
+const AGENT_CONFIG_FILES = [".gemini/config.json",
+    ...AGENT_DIRECTORIES.flatMap((name) => ["hooks.json", "mcp_config.json", "plugins.json"].map((file) => `${name}/${file}`))];
 /** agy が読み込む設定がワークスペースにあると deny を迂回できるので、起動しない（層 B）。 */
 export function assertNoAgentConfig(cwd, root) {
     const stop = fs.realpathSync.native(root);
     let directory = fs.realpathSync.native(cwd);
     for (;;) {
-        const found = [".agents/hooks.json", ".agents/mcp_config.json", ".gemini/config.json"]
-            .map((name) => path.join(directory, name)).filter((file) => fs.existsSync(file));
-        const plugins = path.join(directory, ".agents", "plugins");
-        if (fs.existsSync(plugins) && fs.statSync(plugins).isDirectory()) {
+        const found = AGENT_CONFIG_FILES.map((name) => path.join(directory, name)).filter((file) => fs.existsSync(file));
+        for (const agent of AGENT_DIRECTORIES) {
+            const plugins = path.join(directory, agent, "plugins");
+            if (!fs.statSync(plugins, { throwIfNoEntry: false })?.isDirectory())
+                continue;
             for (const name of fs.readdirSync(plugins)) {
                 const entry = path.join(plugins, name);
                 if (fs.statSync(entry, { throwIfNoEntry: false })?.isDirectory())
@@ -43,7 +46,8 @@ export function createScratchDirectory(parent) {
     return scratch;
 }
 function listFiles(cwd) {
-    return gitOutput(cwd, ["ls-files", "-co", "--exclude-standard", "-z"]).split("\0").filter(Boolean);
+    // 競合中のファイルは段階ごとに出るので、重複を除く。
+    return [...new Set(gitOutput(cwd, ["ls-files", "-co", "--exclude-standard", "-z"]).split("\0").filter(Boolean))];
 }
 /**
  * ヘッドレスの agy はファイルの一覧も検索もできないため、読むべきパスを依頼文に含める。
@@ -66,8 +70,9 @@ export function accessGuidance(agyCwd, listingCwd, writable = false) {
         `The workspace directory is ${agyCwd}. Do not read files outside it.`,
         "Read files with read_file, passing absolute paths."
     ];
+    let fileList = null;
     if (listingCwd) {
-        const files = listFiles(listingCwd);
+        const files = listFiles(listingCwd).filter((file) => lstat(path.join(listingCwd, file)));
         const shown = [];
         let bytes = 0;
         for (const file of files) {
@@ -78,21 +83,33 @@ export function accessGuidance(agyCwd, listingCwd, writable = false) {
             shown.push(line);
         }
         lines.push("", "Files (tracked and untracked, ignored files excluded), relative to the workspace directory:", ...shown);
+        fileList = { shown: shown.length, total: files.length };
         if (shown.length < files.length)
             lines.push(`[File list truncated: showing ${shown.length} of ${files.length} files.]`);
     }
     lines.push("</workspace_access>");
-    return lines.join("\n");
+    return { text: lines.join("\n"), fileList };
+}
+/** 無ければ null。追跡中のフォルダーがファイルに置き換わっていると、POSIX では ENOTDIR になる。 */
+function lstat(file) {
+    try {
+        return fs.lstatSync(file, { throwIfNoEntry: false }) ?? null;
+    }
+    catch (error) {
+        if (error.code === "ENOTDIR")
+            return null;
+        throw error;
+    }
 }
 function stat(file) {
-    const stats = fs.lstatSync(file, { throwIfNoEntry: false });
+    const stats = lstat(file);
     if (!stats)
         return null;
     const type = stats.isFile() ? "file" : stats.isSymbolicLink() ? "link" : stats.isDirectory() ? "directory" : "other";
     return `${type}:${stats.size}:${stats.mtimeMs}`;
 }
 function contentHash(file) {
-    const stats = fs.lstatSync(file, { throwIfNoEntry: false });
+    const stats = lstat(file);
     if (!stats)
         return null;
     if (!stats.isFile())

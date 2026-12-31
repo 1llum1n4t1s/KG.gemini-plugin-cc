@@ -4,8 +4,10 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 export const PLUGIN_ROOT = path.resolve(fileURLToPath(new URL("../..", import.meta.url)));
+/** agy がワークスペースの設定（hook・MCP・プラグイン）を読むディレクトリ。.agents のほかは別名。 */
+export const AGENT_DIRECTORIES = [".agents", ".agent", "_agents", "_agent"];
 /** task --write でも書かせないディレクトリ。git の設定・hook と、次回の agy が読む設定。 */
-export const PROTECTED_DIRECTORIES = [".git", ".agents", ".gemini"];
+export const PROTECTED_DIRECTORIES = [".git", ...AGENT_DIRECTORIES, ".gemini"];
 /** 相対パスのどこかに保護するディレクトリがあるか。Windows は要素の末尾のドットと空白を無視して開くので、落として比べる。 */
 export function hasProtectedDirectory(relative) {
     return relative.split(/[\\/]/).some((name) => PROTECTED_DIRECTORIES.includes(name.replace(/[. ]+$/, "").toLowerCase()));

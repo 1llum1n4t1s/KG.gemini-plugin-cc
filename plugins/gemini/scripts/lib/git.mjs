@@ -12,6 +12,8 @@ const GLOBAL_ARGS = [
     "-c", "format.pretty=medium", "-c", "log.diffMerges=off", "-c", "diff.submodule=short",
     "-c", "core.quotePath=false"
 ];
+// git の hook などから起動されたときに引き継ぐと、cwd と別のリポジトリを対象にしてしまう。
+const REPOSITORY_VARIABLES = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX"];
 const MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
 const MAX_DIFF_BYTES = 512 * 1024;
 export function runGit(cwd, args, maxBuffer = MAX_OUTPUT_BYTES) {
@@ -19,19 +21,26 @@ export function runGit(cwd, args, maxBuffer = MAX_OUTPUT_BYTES) {
     if (!binary)
         throw new CompanionError("git was not found on PATH.", "git");
     const [command, ...rest] = args;
-    const diffFlags = command === "diff" || command === "log" ? ["--no-ext-diff", "--no-textconv"] : [];
+    // .gitmodules の ignore = all などでサブモジュールの変更が一覧から消えると、対象外だと知らせられない。
+    const diffFlags = command === "diff" || command === "log" ? ["--no-ext-diff", "--no-textconv", "--no-color", "--ignore-submodules=none"] : [];
+    const env = { ...process.env, LC_ALL: "C" };
+    for (const name of REPOSITORY_VARIABLES)
+        delete env[name];
     const result = spawnSync(binary, [...GLOBAL_ARGS, command, ...diffFlags, ...rest], {
-        cwd, encoding: "utf8", maxBuffer, shell: false, windowsHide: true, env: { ...process.env, LC_ALL: "C" }
+        cwd, encoding: "utf8", maxBuffer, shell: false, windowsHide: true, env
     });
     const tooLarge = result.error?.code === "ENOBUFS";
     if (result.error && !tooLarge)
         throw new CompanionError(`git could not run: ${result.error.message}`, "git");
+    if (/unknown option[^\r\n]*--no-lazy-fetch/.test(result.stderr ?? "")) {
+        throw new CompanionError("git is too old: it does not support --no-lazy-fetch. Install git 2.45 or later.", "git");
+    }
     return { status: result.status, stdout: result.stdout ?? "", stderr: result.stderr ?? "", tooLarge };
 }
 export function gitOutput(cwd, args) {
     const result = runGit(cwd, args);
     if (result.tooLarge || result.status !== 0) {
-        throw new CompanionError(`git ${args.join(" ")} failed: ${result.tooLarge ? "output too large" : result.stderr.trim()}`, "git");
+        throw new CompanionError(`git ${args.join(" ")} failed: ${result.tooLarge ? "output too large" : result.stderr.trim() || `exit code ${result.status ?? "none"}`}`, "git");
     }
     return result.stdout;
 }
@@ -78,7 +87,8 @@ export function collectBranchReview(root, base) {
     if (raw.some((record) => /^:(?:160000 \d{6}|\d{6} 160000) /.test(record))) {
         throw new CompanionError("The comparison contains submodule changes, which cannot be reviewed completely.", "git");
     }
-    const diff = runGit(root, ["diff", "--binary", "--submodule=short", range], MAX_DIFF_BYTES + 1);
+    // バイナリの中身はモデルが読めず上限だけを使うので、変わったことだけを示す。
+    const diff = runGit(root, ["diff", "--submodule=short", range], MAX_DIFF_BYTES + 1);
     if (diff.tooLarge || Buffer.byteLength(diff.stdout) > MAX_DIFF_BYTES) {
         throw new CompanionError(`The branch diff exceeds ${MAX_DIFF_BYTES / 1024} KiB. Review a smaller range with --base.`, "input-too-large");
     }

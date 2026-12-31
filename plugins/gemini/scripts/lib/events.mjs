@@ -2,6 +2,8 @@
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { stripVTControlCharacters } from "node:util";
+import { escapeFormatControls } from "./git.mjs";
 import { canonical, hasProtectedDirectory, isInside } from "./paths.mjs";
 /** 読み取り専用とみなすツール（不変条件の層 C）。 */
 const ALLOWED_TOOLS = new Set(["view_file", "read_file", "list_dir", "grep_search", "find_by_name", "finish", "search_web"]);
@@ -14,6 +16,8 @@ const READ_ONLY_POLICY = { tools: new Set(), subagentTypes: new Set() };
 const DENIED_BY_RULE = "Matches user-configured deny rule";
 // 規則で決まらず承認が要る操作を、ヘッドレスの agy が自動で断ったときの文面。そこで会話も終わる。
 const APPROVAL_REFUSED = "user denied permission";
+/** 必ずパスを取るツール。パスが読み取れなければ、どこを読んだか確かめられない。 */
+const FILE_READ_TOOLS = new Set(["view_file", "read_file"]);
 const PATH_PARAMETERS = ["Path", "AbsolutePath", "DirectoryPath", "SearchPath", "SearchDirectory"];
 function resolveToolPath(raw, relativeBase) {
     let target = raw;
@@ -142,6 +146,8 @@ export class TurnRecorder {
             // ERROR は読めていない。DONE にならないまま終わった読み取りは、読めた可能性があるので検査する。
             if (step.state === "ERROR")
                 continue;
+            if (step.state === "DONE" && !step.paths.size && FILE_READ_TOOLS.has(step.tool))
+                unexpectedTools.add(step.tool);
             for (const raw of step.paths) {
                 const resolved = resolveToolPath(raw, relativeBase);
                 if (!allowedRoots.some((root) => isInside(resolved, root)))
@@ -151,6 +157,22 @@ export class TurnRecorder {
         return { permissionDenials, unexpectedTools: [...unexpectedTools], outsideReads: [...outsideReads], outsideWrites: [...outsideWrites], approvalStops, reportedWrites: [...reportedWrites] };
     }
 }
+const PRINT_TIMEOUT = /print timeout after/i;
+/** 利用者の操作が要る失敗。agy のエラー文だけを調べ、モデルの回答は調べない。 */
+const KNOWN_FAILURES = [
+    // 「not signed in to MCP server …」は agy 自身のサインインとは別の話。
+    { pattern: /not signed in(?! to )|not logged in|UNAUTHENTICATED/i, classification: "not-authenticated",
+        guidance: "Sign in to agy yourself in a terminal, then run /gemini:setup to check it." },
+    { pattern: /exhausted your (?:quota|capacity)|usage limit reached|quota exceeded|RESOURCE_EXHAUSTED/i, classification: "quota-exhausted",
+        guidance: "The quota of the signed-in account is used up. Do not retry automatically; run /gemini:setup to see the usage." }
+];
+/** 失敗の理由として見せる stderr の末尾。agy が AGY_ERROR の行を出していれば、それだけにする。 */
+function stderrDetail(stderr) {
+    const lines = stripVTControlCharacters(stderr).split(/\r?\n/)
+        .map((line) => line.replace(/[\x00-\x1f\x7f-\x9f]/g, " ").trim()).filter(Boolean);
+    const reported = lines.filter((line) => line.startsWith("AGY_ERROR:")).at(-1);
+    return escapeFormatControls((reported ?? lines.slice(-5).join("\n")).slice(0, 2000));
+}
 function resultErrorMessage(result) {
     const error = result.error;
     if (typeof error === "string")
@@ -158,6 +180,24 @@ function resultErrorMessage(result) {
     return typeof error?.message === "string" ? error.message : null;
 }
 export function classifyTurn(run, result) {
+    const outcome = classifyStatus(run, result);
+    if (outcome.status === "completed" || run.timedOut || run.interrupted || run.spawnError)
+        return outcome;
+    // 普段は agy 自身の期限（--print-timeout）が companion の期限より先に効く。
+    if (PRINT_TIMEOUT.test(run.stderr) || result?.finished_reason === "print_timeout")
+        return classifyStatus({ ...run, timedOut: true }, result);
+    const stderr = stderrDetail(run.stderr);
+    // agy が理由を返していれば、それで決める。stderr の末尾には別件の警告も混ざる。
+    const reason = result && resultErrorMessage(result);
+    const evidence = stderr.startsWith("AGY_ERROR:") ? `${reason ?? ""}\n${stderr}` : reason ?? stderr;
+    const known = KNOWN_FAILURES.find(({ pattern }) => pattern.test(evidence));
+    return {
+        ...outcome,
+        message: stderr ? `${outcome.message}\n${stderr}` : outcome.message,
+        ...(known ? { classification: known.classification, guidance: known.guidance } : {})
+    };
+}
+function classifyStatus(run, result) {
     if (run.timedOut)
         return { status: "failed", stopReason: "cancelled", classification: "timeout", message: "agy did not finish before the time limit." };
     if (run.interrupted)
@@ -168,11 +208,15 @@ export function classifyTurn(run, result) {
         return { status: "failed", stopReason: null, classification: "no-result", message: `agy exited without a result (exit code ${run.exitCode ?? "none"}).` };
     const detail = resultErrorMessage(result);
     const message = detail ?? `agy finished with status ${result.status ?? "none"}.`;
+    const cutShort = typeof result.finished_reason === "string" ? result.finished_reason : "";
     switch (result.status) {
         case "SUCCESS":
+            if (cutShort) {
+                return { status: "failed", stopReason: null, classification: "agy-error", message: detail ?? `agy stopped before the answer was complete (${escapeFormatControls(cutShort.slice(0, 200))}).` };
+            }
             return run.exitCode === 0
                 ? { status: "completed", stopReason: "end_turn", classification: null, message: null }
-                : { status: "failed", stopReason: null, classification: "agy-exit", message: detail ?? `agy reported success but exited with code ${run.exitCode ?? "none"}.` };
+                : { status: "failed", stopReason: null, classification: "agy-exit", message: detail ?? (run.stoppedAfterResult ? "agy returned a result but did not exit, so it was stopped." : `agy reported success but exited with code ${run.exitCode ?? "none"}.`) };
         case "CANCELED":
         case "INTERRUPTED":
             return { status: "cancelled", stopReason: "cancelled", classification: "cancelled", message };

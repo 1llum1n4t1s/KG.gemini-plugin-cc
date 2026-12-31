@@ -3,7 +3,8 @@ const describeChanges = (changes) => changes.map((item) => `${item.change} ${ite
 export function diagnosticLines(report) {
     const lines = [];
     if (report.status !== "completed") {
-        lines.push(`The turn did not complete (status: ${report.status}, stop reason: ${report.stopReason ?? "unknown"}).`);
+        if (report.stopReason !== "end_turn")
+            lines.push(`The turn did not complete (status: ${report.status}, stop reason: ${report.stopReason ?? "unknown"}).`);
         if (report.error)
             lines.push(`Error: ${report.error.message}`);
         if (report.error?.guidance)
@@ -22,13 +23,16 @@ export function diagnosticLines(report) {
     if (report.approvalStops.length)
         lines.push(`agy stopped early because a tool call needed approval: ${report.approvalStops.join("; ")}`);
     if (report.workspaceChanges.length)
-        lines.push(`The workspace changed during the run (not reverted): ${describeChanges(report.workspaceChanges)}`);
+        lines.push(`The workspace changed during the run (not reverted): ${describeChanges(report.workspaceChanges)}${report.workspaceChangeCount > report.workspaceChanges.length ? `, and ${report.workspaceChangeCount - report.workspaceChanges.length} more` : ""}`);
     if (report.changedFiles.length)
         lines.push(`Changed files: ${describeChanges(report.changedFiles)}`);
     if (report.unlistedWrites.length)
         lines.push(`Writes that agy reported but the workspace comparison does not show (ignored files, submodules, or unchanged files): ${report.unlistedWrites.join(", ")}`);
     if (report.workspaceCheck === "failed")
         lines.push("The workspace could not be checked after the run.");
+    if (report.fileList && report.fileList.shown < report.fileList.total) {
+        lines.push(`Gemini was given only ${report.fileList.shown} of ${report.fileList.total} file names, so parts of the repository may not have been examined. Name the important paths in the request to cover them.`);
+    }
     return lines;
 }
 export function renderReview(meta, result, parseError, rawText) {

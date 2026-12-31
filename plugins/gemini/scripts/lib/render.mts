@@ -1,6 +1,6 @@
 // --json を付けないときの表示。
 import type { ReviewResult } from "./review.mjs";
-import type { WorkspaceChange } from "./workspace.mjs";
+import type { FileList, WorkspaceChange } from "./workspace.mjs";
 
 export interface TurnReport {
   status: string;
@@ -12,6 +12,9 @@ export interface TurnReport {
   approvalStops: string[];
   workspaceCheck: string;
   workspaceChanges: WorkspaceChange[];
+  /** workspaceChanges は件数を絞るので、元の件数。 */
+  workspaceChangeCount: number;
+  fileList: FileList | null;
   /** 書き込みを許した実行で変わったファイル。 */
   changedFiles: WorkspaceChange[];
   /** agy が書いたと報告したが、照合の一覧に出ないファイル（ignore されたもの、サブモジュールの中など）。 */
@@ -26,7 +29,7 @@ const describeChanges = (changes: WorkspaceChange[]) => changes.map((item) => `$
 export function diagnosticLines(report: TurnReport): string[] {
   const lines: string[] = [];
   if (report.status !== "completed") {
-    lines.push(`The turn did not complete (status: ${report.status}, stop reason: ${report.stopReason ?? "unknown"}).`);
+    if (report.stopReason !== "end_turn") lines.push(`The turn did not complete (status: ${report.status}, stop reason: ${report.stopReason ?? "unknown"}).`);
     if (report.error) lines.push(`Error: ${report.error.message}`);
     if (report.error?.guidance) lines.push(report.error.guidance);
   }
@@ -36,10 +39,13 @@ export function diagnosticLines(report: TurnReport): string[] {
   if (report.outsideReads.length) lines.push(`Files outside the workspace were read: ${report.outsideReads.join(", ")}`);
   if (report.outsideWrites.length) lines.push(`Files that must not be written were targeted: ${report.outsideWrites.join(", ")}`);
   if (report.approvalStops.length) lines.push(`agy stopped early because a tool call needed approval: ${report.approvalStops.join("; ")}`);
-  if (report.workspaceChanges.length) lines.push(`The workspace changed during the run (not reverted): ${describeChanges(report.workspaceChanges)}`);
+  if (report.workspaceChanges.length) lines.push(`The workspace changed during the run (not reverted): ${describeChanges(report.workspaceChanges)}${report.workspaceChangeCount > report.workspaceChanges.length ? `, and ${report.workspaceChangeCount - report.workspaceChanges.length} more` : ""}`);
   if (report.changedFiles.length) lines.push(`Changed files: ${describeChanges(report.changedFiles)}`);
   if (report.unlistedWrites.length) lines.push(`Writes that agy reported but the workspace comparison does not show (ignored files, submodules, or unchanged files): ${report.unlistedWrites.join(", ")}`);
   if (report.workspaceCheck === "failed") lines.push("The workspace could not be checked after the run.");
+  if (report.fileList && report.fileList.shown < report.fileList.total) {
+    lines.push(`Gemini was given only ${report.fileList.shown} of ${report.fileList.total} file names, so parts of the repository may not have been examined. Name the important paths in the request to cover them.`);
+  }
   return lines;
 }
 

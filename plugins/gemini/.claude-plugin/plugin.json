@@ -1,7 +1,7 @@
 {
   "name": "gemini",
   "version": "1.0.2",
-  "description": "Use the Google Antigravity CLI (agy) from Claude Code to review code, ask read-only questions, or generate images.",
+  "description": "Use the Google Antigravity CLI (agy) from Claude Code to review code, delegate tasks, or generate images.",
   "author": {
     "name": "Kagayoi"
   },

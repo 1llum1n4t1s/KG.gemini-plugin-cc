@@ -44,14 +44,14 @@ async function prepare(command, options, positionals) {
     const agyCwd = command === "task" ? cwd : gitRoot;
     assertNoAgentConfig(agyCwd, gitRoot ?? agyCwd);
     const target = { cwd: agyCwd, workspace: agyCwd, gitRoot, readRoot: gitRoot ?? agyCwd };
-    if (command === "task") {
-        return { ...target, write, targetLabel: "task", prompt: `${request}\n\n${accessGuidance(agyCwd, gitRoot ? agyCwd : null, write)}\n` };
-    }
+    const { text: access, fileList } = accessGuidance(agyCwd, gitRoot ? agyCwd : null, write);
+    if (command === "task")
+        return { ...target, write, fileList, targetLabel: "task", prompt: `${request}\n\n${access}\n` };
     const branch = branchReview ? collectBranchReview(gitRoot, options.base) : null;
     const targetLabel = branch ? `branch diff against ${branch.baseRef} (committed changes only)` : "full repository";
     const content = branch?.content ?? `## Recent Commits\n\n${recentCommits(gitRoot)}\n`;
-    const prompt = buildReviewPrompt(PLUGIN_ROOT, command, { focus: request, language, targetLabel, access: accessGuidance(agyCwd, agyCwd), content });
-    return { ...target, prompt, targetLabel, outputSchema: path.join(PLUGIN_ROOT, "schemas", "review-output.schema.json") };
+    const prompt = buildReviewPrompt(PLUGIN_ROOT, command, { focus: request, language, targetLabel, access, content });
+    return { ...target, prompt, fileList, targetLabel, outputSchema: path.join(PLUGIN_ROOT, "schemas", "review-output.schema.json") };
 }
 function recentCommits(gitRoot) {
     try {
@@ -63,10 +63,14 @@ function recentCommits(gitRoot) {
 }
 /** 表示して、完了したかどうかを返す。 */
 function reportTask({ report, text }, json) {
+    if (!text.trim() && !isIncomplete(report) && !report.changedFiles.length && !report.unlistedWrites.length) {
+        report.status = "failed";
+        report.error = { message: "agy finished without returning an answer.", classification: "empty-response", exitCode: null };
+    }
     if (json)
         console.log(JSON.stringify({ ...report, finalMessage: text }, null, 2));
     else {
-        console.log(text || report.error?.message || report.stderr || "agy returned no output.");
+        console.log(text || report.error?.message || "agy returned no output.");
         for (const line of diagnosticLines(report))
             console.error(line);
     }

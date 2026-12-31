@@ -9,9 +9,20 @@ if (process.env.FAKE_AGY_CHILD) {
 else {
     const scenario = JSON.parse(fs.readFileSync(process.env.FAKE_AGY_SCENARIO, "utf8"));
     const args = process.argv.slice(2);
+    if (scenario.versionPidFile && args[0] !== "--version")
+        fs.writeFileSync(`${scenario.versionPidFile}.next`, "");
     if (args[0] === "login") {
         console.log(scenario.loginExit ? "Not logged in" : "Logged in");
         process.exitCode = scenario.loginExit ?? 0;
+    }
+    else if (args[0] === "--version") {
+        if (scenario.versionPidFile) {
+            fs.writeFileSync(scenario.versionPidFile, String(process.pid));
+            setInterval(() => { }, 1000);
+        }
+        else {
+            console.log("9.9.9");
+        }
     }
     else if (args[0] === "models") {
         console.log("fake-model-low\tFake Model (Low)\nfake-model-high\tFake Model (High)");
@@ -31,6 +42,8 @@ else {
             fs.writeFileSync(file, Buffer.from("ffd8ffe000104a4649460001", "hex"));
         for (const event of scenario.events ?? [])
             process.stdout.write(`${JSON.stringify(event)}\n`);
+        if (scenario.stderr)
+            process.stderr.write(scenario.stderr);
         if (scenario.hangPidFile) {
             // POSIX では bun にスクリプトを渡し直す。コンパイルした exe は自分自身がスクリプトを含む。
             const child = spawn(process.execPath, process.platform === "win32" ? [] : [process.argv[1]], {

@@ -10,7 +10,7 @@ import { JsonlFramer } from "./jsonl.mjs";
 import { brainDirectory, canonical, PLUGIN_ROOT, PROTECTED_DIRECTORIES } from "./paths.mjs";
 import type { TurnReport } from "./render.mjs";
 import { USAGE } from "./usage.mjs";
-import { compareSnapshots, splitChanges, takeSnapshot, type Snapshot, type WorkspaceChange } from "./workspace.mjs";
+import { compareSnapshots, splitChanges, takeSnapshot, type FileList, type Snapshot, type WorkspaceChange } from "./workspace.mjs";
 
 export type Options = ParsedArgs["options"];
 
@@ -64,6 +64,8 @@ export interface Plan {
   /** 読み取りを許すディレクトリ。 */
   readRoot: string;
   prompt: string;
+  /** 依頼文に載せたファイル一覧の件数。 */
+  fileList?: FileList | null;
   /** 構造化結果の schema のパス。 */
   outputSchema?: string;
   policy?: ToolPolicy;
@@ -116,12 +118,14 @@ export async function execute(options: Options, plan: Plan): Promise<Execution> 
 
   let workspaceCheck = "skipped";
   let workspaceChanges: WorkspaceChange[] = [];
+  let workspaceChangeCount = 0;
   let changedFiles: WorkspaceChange[] = [];
   if (before) {
     try {
       const after = takeSnapshot(plan.gitRoot!);
       if (plan.write) ({ changed: changedFiles, unexpected: workspaceChanges } = splitChanges(before, after, plan.gitRoot!, plan.cwd));
       else workspaceChanges = compareSnapshots(before, after);
+      workspaceChangeCount = workspaceChanges.length;
       workspaceChanges = workspaceChanges.slice(0, MAX_CHANGES);
       workspaceCheck = "checked";
     } catch {
@@ -134,7 +138,7 @@ export async function execute(options: Options, plan: Plan): Promise<Execution> 
   const listed = new Set(changedFiles.map((item) => canonical(path.join(plan.gitRoot!, item.path))));
   const outcome = classifyTurn(run, recorder.result);
   return {
-    text: recorder.result?.response ?? recorder.partialText(),
+    text: recorder.result?.response?.trim() ? recorder.result.response : recorder.partialText(),
     structured: recorder.result?.structured_output,
     report: {
       status: outcome.status,
@@ -143,12 +147,14 @@ export async function execute(options: Options, plan: Plan): Promise<Execution> 
       ...tools,
       workspaceCheck,
       workspaceChanges,
+      workspaceChangeCount,
+      fileList: plan.fileList ?? null,
       changedFiles,
       unlistedWrites: reportedWrites.filter((file) => !listed.has(file)),
       stopReason: outcome.stopReason,
       agyStatus: recorder.result?.status ?? null,
       usage: recorder.result?.usage ?? null,
-      error: outcome.classification ? { message: outcome.message!, classification: outcome.classification, exitCode: run.exitCode } : null,
+      error: outcome.classification ? { message: outcome.message!, classification: outcome.classification, exitCode: run.exitCode, ...(outcome.guidance ? { guidance: outcome.guidance } : {}) } : null,
       turnStopUnconfirmed: run.turnStopUnconfirmed,
       stderr: run.stderr
     }
@@ -176,6 +182,8 @@ function failedReport(options: Options, emptyResult: Record<string, unknown>, er
     approvalStops: [],
     workspaceCheck: "skipped",
     workspaceChanges: [],
+    workspaceChangeCount: 0,
+    fileList: null,
     changedFiles: [],
     unlistedWrites: [],
     stopReason: null,
