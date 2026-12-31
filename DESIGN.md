@@ -25,28 +25,11 @@ Claude Code から Google Antigravity CLI（`agy`）を読み取り専用で呼�
 
 ## 書き込みを許す実行（task --write）
 
-cwd の中のファイルの作成と編集だけを許す。git リポジトリでないとき、cwd が保護するディレクトリ（`.git`・`.gemini`・`.agents` とその別名）の中のときは起動しない。ほかのコマンドは `--write` を受け付けない。以下の `agy` の動作は 1.6.3（Windows）で確認した。
-
-- **層 A:** `write_file(*)` の deny は allow より優先され、編集がすべて止まる。そのため外し、代わりに cwd 直下の保護するディレクトリへの `write_file` を拒否する。コマンド・URL・MCP の拒否は残す。allow は書かない。cwd の中は `agy` の既定で書け、外は承認が要る操作になり、ヘッドレスでは断られる。allow を書くと、`.env` などに対する `agy` 自身の保護も外れる。
-- **層 B:** 変えない。
-- **層 C:** `write_file` と `edit_file` を追加で許す。パスが cwd と今回の `brain` の外か、保護するディレクトリの中（どの深さでも）なら `outsideWrites` に入れて未完了にする。書いた場所が分からないときも未完了にする。
-- **層 D:** cwd の中のファイルの差は `changedFiles` に、それ以外（cwd の外のファイル、HEAD、index、git の設定と hook）は `workspaceChanges` に分け、後者があれば未完了にする。どちらも元には戻さない。
-
-承認が要る操作が断られると、`agy` は会話を途中で終えながら `SUCCESS` を返す。これは `approvalStops` に入れ、読み取り専用の実行も含めて未完了にする。
-
-シェルを許さないので、モデルはテストの実行もファイルの削除・改名もできない。コマンドの書き込み先は制限できず、層 C でも追えないためである。
+cwd の中のファイルの作成と編集だけを許し、シェルは許さない。層ごとの変更点と理由は [docs/design/write-mode.md](docs/design/write-mode.md) にある。
 
 ## 画像生成（imagine）
 
-`agy` は画像生成を内蔵のサブエージェント `image-generator` に任せ、画像を `~/.gemini/antigravity-cli/brain/<sessionId>` の直下に保存する（1.5.32 で確認。画像モデルは `gemini-nano-banana-3` で、選ぶ手段は無い）。層 C のままでは必ず未完了になるため、`imagine` に限って次のように変える。review・audit・task の 4 層は変えない。
-
-- 層 A はそのまま使う。層 D もワークスペースに対して行い、差があれば画像を保存しない。
-- 層 C は `generate_image`・`wait`・`send_message`（サーバーの混雑などで失敗したとき、親が `image-generator` へ再試行を頼むのに使う。1.5.32 で確認）と、種類が `image-generator` だけの `invoke_subagent` を追加で許す。種類が分からないもの、他の種類が混ざるもの、`define_subagent` は許可外のままにする。
-- サブエージェントの中の操作は追えないので、cwd を空の一時ディレクトリにし、ワークスペースの場所もファイル一覧も渡さない。読み取りを許す場所もそこだけにする。層 B はその一時ディレクトリから、それを含む git ルートまでに対して行う。一時ディレクトリは終了時に消す。
-- 参照画像（`--image`）は、先頭のバイトで画像と確かめてから `reference-<番号>` の名前で空の一時ディレクトリへコピーし、そのパスだけを依頼文に書く。元のファイルの場所は渡さず、名前だけを添える。モデルは `image-generator` に `generate_image` の `ImagePaths` として渡させる（1.6.3 で、渡るところまで確認。画像生成の利用枠が尽き、生成結果は未確認）。利用者が名指ししたファイルなので、ワークスペースの外でも受け付ける。渡せないときは、参照なしで生成させない。
-- 画像は `companion` が `--output` へコピーする。保存先は、リンクをたどった先がワークスペースの内側で `.git` の外にあることを起動前に確かめる。既存のファイルは上書きしない。
-- 画像かどうかは拡張子ではなく先頭のバイトで判定する（PNG・JPEG・WebP）。作り直しの途中の画像も残るため、応答がファイル名を挙げていればそれだけを保存する。
-- 完了の条件を満たさないときは保存せず、`status` を `failed` か未完了にし、生成済みの画像の場所を `unsavedPaths` で、会話の場所を `artifactDirectory` で示す。
+サブエージェント内の操作は追えないため、空の一時ディレクトリで実行し、画像は `companion` が保存する。詳細は [docs/design/image-generation.md](docs/design/image-generation.md) にある。
 
 ## プロセスの所有
 
@@ -58,12 +41,7 @@ companion は `agy` を 1 つ起動し、期限・シグナル・結果を返し
 
 ## MCP サーバー（gemini-mcp）
 
-stdio の MCP サーバーで、依存パッケージは無い。ツールは `review`・`adversarial_review`・`audit`・`rescue`・`imagine`・`setup` で、呼び出しごとに companion を子プロセスとして 1 回動かし、標準出力と標準エラーを返す。終了コードが 0 でなければ `isError` にする。守りと完了の条件は companion のものをそのまま使い、サーバーでは緩めない。
-
-- 引数はサーバーで検査し、配列のまま companion へ渡す。依頼文と画像の説明は標準入力で渡す。
-- 時間切れ（既定 590 秒、`GEMINI_MCP_TIMEOUT_SECONDS`）・取り消し・切断では、IPC を切って companion に `agy` を止めさせる。10 秒で終わらなければツリーごと強制終了する。サーバー自体が消えたときも IPC が切れるので、同じ手順で止まる（Windows では companion も一緒に止まることがあり、その場合は imagine の一時ディレクトリが残る）。
-- `agy` の期限はサーバーより 30 秒短くし、途中までの結果と理由を返せるようにする。`GEMINI_PLUGIN_TIMEOUT_SECONDS` がより短ければ、それを使う。
-- 実行中は 15 秒ごとに進捗を通知する（クライアントが `progressToken` を渡したとき）。
+呼び出しごとに companion を子プロセスとして 1 回動かし、守りと完了の条件は緩めない。引数の扱いと停止の手順は [docs/design/mcp-server.md](docs/design/mcp-server.md) にある。
 
 ## 起動する実行ファイル
 
