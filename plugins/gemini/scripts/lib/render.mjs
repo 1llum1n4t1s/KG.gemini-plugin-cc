@@ -1,3 +1,6 @@
+// --json を付けないときの表示。
+import { displayPath } from "./git.mjs";
+const MAX_OMITTED = 20;
 const describeChanges = (changes) => changes.map((item) => `${item.change} ${item.path}`).join(", ");
 /** 本文の後に stderr へ出す診断。終了コード 1 の理由を追えるようにする。 */
 export function diagnosticLines(report) {
@@ -32,6 +35,10 @@ export function diagnosticLines(report) {
         lines.push("The workspace could not be checked after the run.");
     if (report.fileList && report.fileList.shown < report.fileList.total) {
         lines.push(`Gemini was given only ${report.fileList.shown} of ${report.fileList.total} file names, so parts of the repository may not have been examined. Name the important paths in the request to cover them.`);
+    }
+    if (report.omittedFiles.length) {
+        const shown = report.omittedFiles.slice(0, MAX_OMITTED).map((item) => `${displayPath(item.path)} (${item.reason})`).join(", ");
+        lines.push(`Uncommitted files that may have changed but were not reviewed: ${shown}${report.omittedFiles.length > MAX_OMITTED ? `, and ${report.omittedFiles.length - MAX_OMITTED} more` : ""}`);
     }
     return lines;
 }

@@ -39,6 +39,8 @@ interface PromptInput {
   focus: string;
   language: string | undefined;
   targetLabel: string;
+  /** 差分が何を含むか。audit では使わない。 */
+  diffScope?: string;
   access: string;
   content: string;
 }
@@ -48,6 +50,7 @@ export function buildReviewPrompt(root: string, command: "review" | "adversarial
   const focus = input.focus.trim();
   const variables: Record<string, string> = {
     TARGET_LABEL: input.targetLabel,
+    DIFF_SCOPE: input.diffScope ?? "",
     USER_FOCUS: focus ? input.focus : command === "audit" ? DEFAULT_AUDIT_FOCUS : "No extra focus provided.",
     RESPONSE_LANGUAGE_RULE: languageRule(input.language, focus),
     WORKSPACE_ACCESS: input.access,

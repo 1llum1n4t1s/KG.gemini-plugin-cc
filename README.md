@@ -23,15 +23,23 @@ This project is derived from [openai/codex-plugin-cc](https://github.com/openai/
 | Command | What it does |
 | --- | --- |
 | `/gemini:setup` | Checks the executable and sign-in, and prints the available models and usage. |
-| `/gemini:review` | Reviews the **committed** branch diff only. Uncommitted changes are not reviewed. |
-| `/gemini:adversarial-review` | Reviews the same committed diff, but challenges the approach, tradeoffs, and assumptions. |
+| `/gemini:review` | Reviews your uncommitted changes (staged, unstaged, and untracked files) if there are any, and otherwise the committed branch diff. |
+| `/gemini:adversarial-review` | Reviews the same changes, but challenges the approach, tradeoffs, and assumptions. |
 | `/gemini:audit` | Audits the whole repository as it exists on disk. |
 | `/gemini:rescue` | Delegates a task to Gemini. It can edit files in the repository when you ask for changes. |
 | `/gemini:imagine` | Generates an image with Nano Banana, optionally from reference images, and saves it in the workspace. |
 
 Claude can also run these commands itself. Their descriptions tell it to do so only when you, or a skill you started, ask for them; `setup` may also run when `agy` is missing or not signed in.
 
-`review` and `adversarial-review` accept `--base <ref>`, `--model <slug>`, `--language <bcp47>`, and a free-form focus.
+`review` and `adversarial-review` accept `--scope auto|working-tree|branch`, `--base <ref>`, `--model <slug>`, `--effort <level>`, `--language <bcp47>`, and a free-form focus. `audit` accepts the same options except `--scope` and `--base`. The result names what was reviewed. To review committed changes while you have uncommitted ones, pass `--scope branch` or `--base <ref>`:
+
+```text
+/gemini:review
+/gemini:review --scope branch
+/gemini:review --base develop --effort high Check the error handling
+```
+
+A review of uncommitted changes leaves out the contents of some files and lists them in the output: untracked files over 512 KiB, tracked files over 32 MiB, changes beyond 256 MiB in total, linked folders, nested repositories, submodules, and files that use a git content filter such as Git LFS or git-crypt. Uncommitted changes inside a submodule are not detected.
 
 `rescue` accepts `--write`, `--model <slug>`, `--effort <level>`, and a task. With `--write`, Gemini can create and edit files under the current directory of a git repository. It cannot run commands, so it cannot run tests or delete or rename files:
 
@@ -61,18 +69,18 @@ bun --config=<plugin>/config/bunfig.toml --no-env-file <plugin>/scripts/gemini-c
 
 ```text
 setup  [--json]
-review [--base <ref>] [--scope auto|branch] [--model <slug>] [--cwd <dir>] [--language <bcp47>] [--json] [-- focus]
+review [--base <ref>] [--scope auto|working-tree|branch] [--model <slug>] [--effort <level>] [--cwd <dir>] [--language <bcp47>] [--json] [-- focus]
 adversarial-review  (same options as review)
-audit  [--model <slug>] [--cwd <dir>] [--language <bcp47>] [--json] [-- focus]
-task   [--write] [--model <slug>] [--effort none|low|medium|high|xhigh|max] [--cwd <dir>] [--prompt-file <path>] [--json] [-- prompt]
+audit  [--model <slug>] [--effort <level>] [--cwd <dir>] [--language <bcp47>] [--json] [-- focus]
+task   [--write] [--model <slug>] [--effort <level>] [--cwd <dir>] [--prompt-file <path>] [--json] [-- prompt]
 imagine [--image <path>]... [--output <dir>] [--aspect <w:h>] [--model <slug>] [--cwd <dir>] [--prompt-file <path>] [--json] [-- description]
 ```
 
-Add `--help` as the last option of any command to print this usage without starting `agy`.
+`<level>` is `none`, `low`, `medium`, `high`, `xhigh`, or `max`. Add `--help` as the last option of any command to print this usage without starting `agy`.
 
 All runs are in the foreground, and the model writes to the workspace only with `task --write`. For `imagine`, the companion itself copies the finished images into `--output`. `--background`, `--resume`, `--resume-last`, and `--stop-gate` are rejected, and so is `--write` for every other command.
 
-Exit code `0` means the run completed. `1` means it failed or is incomplete: do not treat the answer as approval. Use `--json` to see the reason (`status`, `stopReason`, `error`, `unexpectedTools`, `outsideReads`, `outsideWrites`, `approvalStops`, `workspaceChanges`, `workspaceCheck`, `turnStopUnconfirmed`, `parseError`). For `task --write`, `changedFiles` lists the edited files that git can see; an incomplete run does not revert them. For `imagine`, `images` lists the saved files, `unsavedPaths` lists generated files that were not saved, and `artifactDirectory` is where `agy` keeps the originals.
+Exit code `0` means the run completed. `1` means it failed or is incomplete: do not treat the answer as approval. Use `--json` to see the reason (`status`, `stopReason`, `error`, `unexpectedTools`, `outsideReads`, `outsideWrites`, `approvalStops`, `workspaceChanges`, `workspaceCheck`, `turnStopUnconfirmed`, `parseError`). `omittedFiles` lists uncommitted files that the reviewed diff leaves out. For `task --write`, `changedFiles` lists the edited files that git can see; an incomplete run does not revert them. For `imagine`, `images` lists the saved files, `unsavedPaths` lists generated files that were not saved, and `artifactDirectory` is where `agy` keeps the originals.
 
 ## MCP server
 
@@ -99,7 +107,7 @@ A run can take several minutes, so set the client's tool timeout to 600 seconds 
 
 The plugin denies writes, shell commands, network fetches, and MCP tools through a settings file, refuses to start when the workspace contains agent configuration, checks every tool call against an allowlist, and compares the workspace before and after the run. It **cannot prevent** reads outside the workspace; it only detects them afterwards. `imagine` has to allow the image generation subagent, whose own tool calls are not checked, so it runs in an empty temporary directory instead of the workspace. `task --write` allows file edits under the current directory only: `agy` refuses other locations, except the system temporary directory, where a write is only detected afterwards. Edits to ignored files or inside submodules do not appear in `changedFiles`; they are listed separately in `unlistedWrites`, as reported by `agy`. See [DESIGN.md](DESIGN.md) for the full list of limits.
 
-File contents that the model reads, and the diff and file list in the prompt, are sent to the model provider through `agy`.
+File contents that the model reads, and the diff and file list in the prompt, are sent to the model provider through `agy`. With uncommitted changes, the diff includes the contents of untracked files that `.gitignore` does not exclude.
 
 ## Development
 

@@ -11,6 +11,7 @@ import { brainDirectory, canonical, PLUGIN_ROOT, PROTECTED_DIRECTORIES } from ".
 import type { TurnReport } from "./render.mjs";
 import { USAGE } from "./usage.mjs";
 import { compareSnapshots, splitChanges, takeSnapshot, type FileList, type Snapshot, type WorkspaceChange } from "./workspace.mjs";
+import type { OmittedFile } from "./worktree.mjs";
 
 export type Options = ParsedArgs["options"];
 
@@ -66,6 +67,8 @@ export interface Plan {
   prompt: string;
   /** 依頼文に載せたファイル一覧の件数。 */
   fileList?: FileList | null;
+  /** 未コミットの変更のうち、差分に載せられなかったもの。 */
+  omittedFiles?: OmittedFile[];
   /** 構造化結果の schema のパス。 */
   outputSchema?: string;
   policy?: ToolPolicy;
@@ -149,6 +152,7 @@ export async function execute(options: Options, plan: Plan): Promise<Execution> 
       workspaceChanges,
       workspaceChangeCount,
       fileList: plan.fileList ?? null,
+      omittedFiles: plan.omittedFiles ?? [],
       changedFiles,
       unlistedWrites: reportedWrites.filter((file) => !listed.has(file)),
       stopReason: outcome.stopReason,
@@ -184,6 +188,7 @@ function failedReport(options: Options, emptyResult: Record<string, unknown>, er
     workspaceChanges: [],
     workspaceChangeCount: 0,
     fileList: null,
+    omittedFiles: [],
     changedFiles: [],
     unlistedWrites: [],
     stopReason: null,

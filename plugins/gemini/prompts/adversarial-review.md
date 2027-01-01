@@ -32,7 +32,7 @@ Prioritize the kinds of failures that are expensive, dangerous, or hard to detec
 <review_method>
 Actively try to disprove the change.
 Start from the diff, then read the surrounding files, the call sites, and the tests that cover it.
-The diff covers committed changes only. Files on disk may also contain uncommitted changes; do not report those as part of this change.
+{{DIFF_SCOPE}}
 Look for violated invariants, missing guards, unhandled failure paths, and assumptions that stop being true under stress.
 Trace how bad inputs, retries, concurrent actions, or partially completed operations move through the code.
 If the user supplied a focus area, weight it heavily, but still report any other material issue you can defend.

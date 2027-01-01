@@ -1,4 +1,4 @@
-// 読み取り専用の git 実行と、コミット済みブランチ差分の収集。
+// 読み取り専用の git 実行と、コミット済みブランチ差分の収集。未コミットの差分は worktree.mts で集める。
 // 引数の組み立てと branch 比較は grok-plugin-cc の git.mts / git-parse.mts から移植した。
 // 作業ツリーと比較するコマンド（status、引数なしの diff など）は clean/process filter を実行するので使わない。
 import { spawnSync } from "node:child_process";
@@ -15,8 +15,8 @@ const GLOBAL_ARGS = [
 // git の hook などから起動されたときに引き継ぐと、cwd と別のリポジトリを対象にしてしまう。
 const REPOSITORY_VARIABLES = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX"];
 const MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
-const MAX_DIFF_BYTES = 512 * 1024;
-export function runGit(cwd, args, maxBuffer = MAX_OUTPUT_BYTES) {
+export const MAX_DIFF_BYTES = 512 * 1024;
+export function runGit(cwd, args, options = {}) {
     const binary = findExecutable("git", process.env, [cwd, process.cwd()]);
     if (!binary)
         throw new CompanionError("git was not found on PATH.", "git");
@@ -26,8 +26,9 @@ export function runGit(cwd, args, maxBuffer = MAX_OUTPUT_BYTES) {
     const env = { ...process.env, LC_ALL: "C" };
     for (const name of REPOSITORY_VARIABLES)
         delete env[name];
+    Object.assign(env, options.env);
     const result = spawnSync(binary, [...GLOBAL_ARGS, command, ...diffFlags, ...rest], {
-        cwd, encoding: "utf8", maxBuffer, shell: false, windowsHide: true, env
+        cwd, encoding: "utf8", input: options.input ?? "", maxBuffer: options.maxBuffer ?? MAX_OUTPUT_BYTES, shell: false, windowsHide: true, env
     });
     const tooLarge = result.error?.code === "ENOBUFS";
     if (result.error && !tooLarge)
@@ -37,8 +38,8 @@ export function runGit(cwd, args, maxBuffer = MAX_OUTPUT_BYTES) {
     }
     return { status: result.status, stdout: result.stdout ?? "", stderr: result.stderr ?? "", tooLarge };
 }
-export function gitOutput(cwd, args) {
-    const result = runGit(cwd, args);
+export function gitOutput(cwd, args, options = {}) {
+    const result = runGit(cwd, args, options);
     if (result.tooLarge || result.status !== 0) {
         throw new CompanionError(`git ${args.join(" ")} failed: ${result.tooLarge ? "output too large" : result.stderr.trim() || `exit code ${result.status ?? "none"}`}`, "git");
     }
@@ -57,6 +58,19 @@ export function findGitRoot(cwd) {
 export function escapeFormatControls(text) {
     return text.replace(/[\u061C\u200B-\u200F\u202A-\u202E\u2066-\u2069\u2028\u2029\uFEFF]/g, (char) => `\\u${char.codePointAt(0).toString(16).padStart(4, "0")}`);
 }
+/** 一覧に 1 行で載せるパス。 */
+export function displayPath(file) {
+    return escapeFormatControls(/[\x00-\x1f\x7f]/.test(file) ? JSON.stringify(file) : file);
+}
+/** 差分の本文。バイナリの中身はモデルが読めず上限だけを使うので、変わったことだけを示す。 */
+export function readDiff(root, args, tooLargeMessage, options = {}) {
+    const diff = runGit(root, ["diff", "--submodule=short", ...args], { ...options, maxBuffer: MAX_DIFF_BYTES + 1 });
+    if (diff.tooLarge || Buffer.byteLength(diff.stdout) > MAX_DIFF_BYTES)
+        throw new CompanionError(tooLargeMessage, "input-too-large");
+    if (diff.status !== 0)
+        throw new CompanionError(`git diff failed: ${diff.stderr.trim()}`, "git");
+    return diff.stdout;
+}
 function detectDefaultBranch(root) {
     const symbolic = runGit(root, ["symbolic-ref", "refs/remotes/origin/HEAD"]);
     const remoteHead = symbolic.stdout.trim();
@@ -70,7 +84,7 @@ function detectDefaultBranch(root) {
     }
     throw new CompanionError("The default branch could not be detected. Pass --base <ref>.", "git");
 }
-function section(title, body) {
+export function section(title, body) {
     return [`## ${title}`, "", body.trim() ? body : "(none)", ""].join("\n");
 }
 /** base との merge-base から HEAD までのコミット済み差分を集める。 */
@@ -87,19 +101,13 @@ export function collectBranchReview(root, base) {
     if (raw.some((record) => /^:(?:160000 \d{6}|\d{6} 160000) /.test(record))) {
         throw new CompanionError("The comparison contains submodule changes, which cannot be reviewed completely.", "git");
     }
-    // バイナリの中身はモデルが読めず上限だけを使うので、変わったことだけを示す。
-    const diff = runGit(root, ["diff", "--submodule=short", range], MAX_DIFF_BYTES + 1);
-    if (diff.tooLarge || Buffer.byteLength(diff.stdout) > MAX_DIFF_BYTES) {
-        throw new CompanionError(`The branch diff exceeds ${MAX_DIFF_BYTES / 1024} KiB. Review a smaller range with --base.`, "input-too-large");
-    }
-    if (diff.status !== 0)
-        throw new CompanionError(`git diff failed: ${diff.stderr.trim()}`, "git");
+    const diff = readDiff(root, [range], `The branch diff exceeds ${MAX_DIFF_BYTES / 1024} KiB. Review a smaller range with --base.`);
     return {
         baseRef,
         content: escapeFormatControls([
             section("Commit Log", gitOutput(root, ["log", "--oneline", "--decorate", range]).trim()),
             section("Diff Stat", gitOutput(root, ["diff", "--stat", range]).trim()),
-            section("Branch Diff", diff.stdout)
+            section("Branch Diff", diff)
         ].join("\n"))
     };
 }

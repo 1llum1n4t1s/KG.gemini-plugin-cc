@@ -1,6 +1,8 @@
 // --json を付けないときの表示。
+import { displayPath } from "./git.mjs";
 import type { ReviewResult } from "./review.mjs";
 import type { FileList, WorkspaceChange } from "./workspace.mjs";
+import type { OmittedFile } from "./worktree.mjs";
 
 export interface TurnReport {
   status: string;
@@ -15,6 +17,8 @@ export interface TurnReport {
   /** workspaceChanges は件数を絞るので、元の件数。 */
   workspaceChangeCount: number;
   fileList: FileList | null;
+  /** 未コミットの変更のうち、中身を依頼文に載せられなかったもの。 */
+  omittedFiles: OmittedFile[];
   /** 書き込みを許した実行で変わったファイル。 */
   changedFiles: WorkspaceChange[];
   /** agy が書いたと報告したが、照合の一覧に出ないファイル（ignore されたもの、サブモジュールの中など）。 */
@@ -22,6 +26,8 @@ export interface TurnReport {
   turnStopUnconfirmed: boolean;
   error: { message: string; classification: string; exitCode: number | null; guidance?: string } | null;
 }
+
+const MAX_OMITTED = 20;
 
 const describeChanges = (changes: WorkspaceChange[]) => changes.map((item) => `${item.change} ${item.path}`).join(", ");
 
@@ -45,6 +51,10 @@ export function diagnosticLines(report: TurnReport): string[] {
   if (report.workspaceCheck === "failed") lines.push("The workspace could not be checked after the run.");
   if (report.fileList && report.fileList.shown < report.fileList.total) {
     lines.push(`Gemini was given only ${report.fileList.shown} of ${report.fileList.total} file names, so parts of the repository may not have been examined. Name the important paths in the request to cover them.`);
+  }
+  if (report.omittedFiles.length) {
+    const shown = report.omittedFiles.slice(0, MAX_OMITTED).map((item) => `${displayPath(item.path)} (${item.reason})`).join(", ");
+    lines.push(`Uncommitted files that may have changed but were not reviewed: ${shown}${report.omittedFiles.length > MAX_OMITTED ? `, and ${report.omittedFiles.length - MAX_OMITTED} more` : ""}`);
   }
   return lines;
 }

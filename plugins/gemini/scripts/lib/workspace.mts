@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { CompanionError } from "./args.mjs";
-import { escapeFormatControls, findGitRoot, gitOutput, runGit } from "./git.mjs";
+import { displayPath, findGitRoot, gitOutput, runGit } from "./git.mjs";
 import { AGENT_DIRECTORIES, hasProtectedDirectory, isInside, PROTECTED_DIRECTORIES } from "./paths.mjs";
 
 const MAX_LISTING_BYTES = 64 * 1024;
@@ -84,7 +84,7 @@ export function accessGuidance(agyCwd: string, listingCwd: string | null, writab
     const shown: string[] = [];
     let bytes = 0;
     for (const file of files) {
-      const line = escapeFormatControls(/[\x00-\x1f\x7f]/.test(file) ? JSON.stringify(file) : file);
+      const line = displayPath(file);
       bytes += Buffer.byteLength(line) + 1;
       if (bytes > MAX_LISTING_BYTES) break;
       shown.push(line);
@@ -111,7 +111,7 @@ export interface WorkspaceChange {
 }
 
 /** 無ければ null。追跡中のフォルダーがファイルに置き換わっていると、POSIX では ENOTDIR になる。 */
-function lstat(file: string): fs.Stats | null {
+export function lstat(file: string): fs.Stats | null {
   try {
     return fs.lstatSync(file, { throwIfNoEntry: false }) ?? null;
   } catch (error) {

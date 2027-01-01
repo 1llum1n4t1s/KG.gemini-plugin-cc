@@ -2,6 +2,9 @@
 
 ## 未リリース
 
+- `review` と `adversarial-review` で、未コミットの変更（ステージ済み・未ステージ・未追跡）をレビューできるようにしました。**未コミットの変更があると、既定でそちらを対象にします**。これまでどおりコミット済みの差分だけを見るには `--scope branch` か `--base <ref>` を付けます。
+- `review`・`adversarial-review`・`audit` で `--effort` を使えるようにしました。MCP サーバーでも `scope` と `effort` を渡せます。
+
 ## [1.1.0] — 2027-01-01
 
 - Toolport などの MCP クライアントから使える MCP サーバー（`scripts/gemini-mcp.mjs`）を追加しました。`review`・`adversarial_review`・`audit`・`rescue`・`imagine`・`setup` を呼べます。

@@ -6,7 +6,7 @@ Claude Code から Google Antigravity CLI（`agy`）を読み取り専用で呼�
 
 1. 引数を解析し、受け付けないフラグはここで失敗にする。
 2. ワークスペースの agent 設定を検査する。
-3. 依頼文を組み立てる（review と adversarial-review はコミット済みの差分、audit と task はファイル一覧と読み方の案内）。
+3. 依頼文を組み立てる（review と adversarial-review は未コミットかコミット済みの差分、audit と task はファイル一覧と読み方の案内）。
 4. 作業ツリーを記録し、`agy` を stream-json で 1 回起動して stdin に依頼文を 1 行書く。
 5. イベントを集約し、ツール利用・終了状態・作業ツリーの差を判定する。
 
@@ -48,7 +48,7 @@ companion は `agy` を 1 つ起動し、期限・シグナル・結果を返し
 - `agy` と `git` を PATH から探すときは、相対ディレクトリと、realpath がワークスペース（`.git` を持つ祖先、無ければ cwd）の内側になる項目を除く。そのため git 管理外のホームなどで実行すると、その下の PATH 項目も使わない。`AGY_BIN` は、Windows では `.exe` だけを受け付ける。
 - Bun は作業フォルダーの `bunfig.toml` の `preload` をスクリプトより先に実行し、`--no-env-file` では止まらない。Bun で companion を起動するときは、同梱の `config/bunfig.toml` を `--config=<絶対パス>` で必ず指定する。
 
-git の比較は object 間だけを使う。作業ツリーと比較するコマンドは clean/process filter を実行するため使わない。`GIT_DIR` などリポジトリの場所を変える環境変数は引き継がない。`--no-lazy-fetch` が要るので、git は 2.45 以降とする。
+git の比較は object 間だけを使う。作業ツリーと比較するコマンドは clean/process filter を実行するため使わない。未コミットの差分の集め方は [docs/design/uncommitted-review.md](docs/design/uncommitted-review.md) にある。`GIT_DIR` などリポジトリの場所を変える環境変数は引き継がない。`--no-lazy-fetch` が要るので、git は 2.45 以降とする。
 
 ## 完了の条件
 
@@ -64,6 +64,7 @@ git の比較は object 間だけを使う。作業ツリーと比較するコ�
 - 層 D は実行中に利用者や別のプロセスが行った変更も区別せず、差として報告する。
 - git 管理外の task は作業ツリーを照合しない（`workspaceCheck: "skipped"`）。
 - `imagine` のサブエージェントが行った操作は検査しない。ワークスペース外の読み取りがあっても検出できない。
+- 未コミットの変更のうち、filter の対象や大きいファイルなどは差分に載せられず、`omittedFiles` で示すだけである。サブモジュールの中の未コミットの変更は検出しない。
 - 層 B の検査と `agy` の起動の間に作られた設定は検出できない。
 - Windows では、`agy` が先に終了して子孫だけが残った場合、子孫を止められない（`turnStopUnconfirmed`）。
 - companion と見張りが同時に強制終了されると、`agy` が残ることがある。

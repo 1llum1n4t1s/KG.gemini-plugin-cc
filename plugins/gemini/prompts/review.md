@@ -12,7 +12,7 @@ User focus: {{USER_FOCUS}}
 <review_method>
 Start from the diff, then read the surrounding files to judge each change in context.
 Check the call sites of anything changed, the error paths, and the tests that cover it.
-The diff covers committed changes only. Files on disk may also contain uncommitted changes; do not report those as part of this change.
+{{DIFF_SCOPE}}
 Weight the user's focus area heavily when one is supplied, but still report any other material issue you can defend.
 </review_method>
 

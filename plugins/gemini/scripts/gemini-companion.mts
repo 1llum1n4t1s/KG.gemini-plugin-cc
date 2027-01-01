@@ -3,33 +3,37 @@ import path from "node:path";
 import process from "node:process";
 
 import { CompanionError } from "./lib/args.mjs";
-import { collectBranchReview, findGitRoot, gitOutput } from "./lib/git.mjs";
+import { collectBranchReview, displayPath, findGitRoot, gitOutput } from "./lib/git.mjs";
 import { runImagine } from "./lib/imagine.mjs";
 import { canonical, hasProtectedDirectory, PLUGIN_ROOT, PROTECTED_DIRECTORIES } from "./lib/paths.mjs";
 import { diagnosticLines, renderReview } from "./lib/render.mjs";
 import { buildReviewPrompt, normalizeLanguageTag, readReviewResult } from "./lib/review.mjs";
 import { runSetup } from "./lib/setup.mjs";
 import { execute, isIncomplete, readTaskPrompt, resolveDirectory, runReported, type Execution, type Options, type Plan } from "./lib/turn.mjs";
-import { EFFORTS, USAGE } from "./lib/usage.mjs";
+import { EFFORTS, SCOPES, USAGE } from "./lib/usage.mjs";
 import { accessGuidance, assertNoAgentConfig } from "./lib/workspace.mjs";
+import { collectWorktreeReview } from "./lib/worktree.mjs";
 
 type Command = "review" | "adversarial-review" | "audit" | "task";
 const REVIEW_KINDS = { review: "Review", "adversarial-review": "Adversarial Review", audit: "Audit" };
+
+const BRANCH_SCOPE = "The diff covers committed changes only. Files on disk may also contain uncommitted changes; do not report those as part of this change.";
+const WORKTREE_SCOPE = "The diff covers uncommitted changes only: first what is staged, then what is unstaged or untracked. Files on disk contain all of them, so a staged change can already be changed again by the unstaged diff; judge the final state. Files listed as not shown are not part of the diff: do not read them, because they can hold decrypted secrets or content from outside the repository, and mention in the summary that they were not reviewed.";
 
 interface TextPlan extends Plan {
   targetLabel: string;
 }
 
 async function prepare(command: Command, options: Options, positionals: string[]): Promise<TextPlan> {
-  const branchReview = command === "review" || command === "adversarial-review";
+  const diffReview = command === "review" || command === "adversarial-review";
   const effort = options.effort as string | undefined;
   if (effort !== undefined) {
-    if (command !== "task") throw new CompanionError("--effort is supported only by task.", "unsupported-option");
     if (!EFFORTS.includes(effort)) throw new CompanionError(`Unsupported --effort: ${effort}. Use one of ${EFFORTS.join(", ")}.`, "invalid-arguments");
   }
   const scope = (options.scope as string | undefined) ?? "auto";
-  if (branchReview && scope !== "auto" && scope !== "branch") {
-    throw new CompanionError(`--scope ${scope} is not supported: ${command} covers committed branch changes only. Use --scope branch or --base <ref>, or run audit.`, "unsupported-option");
+  if (diffReview && !SCOPES.includes(scope)) throw new CompanionError(`Unsupported --scope: ${scope}. Use one of ${SCOPES.join(", ")}.`, "invalid-arguments");
+  if (diffReview && scope === "working-tree" && options.base !== undefined) {
+    throw new CompanionError("--base compares commits and cannot be used with --scope working-tree.", "invalid-arguments");
   }
   if (command === "audit" && options.base !== undefined) throw new CompanionError("--base cannot be used with audit.", "invalid-arguments");
   const language = options.language === undefined ? undefined : normalizeLanguageTag(options.language as string);
@@ -51,11 +55,28 @@ async function prepare(command: Command, options: Options, positionals: string[]
   const target = { cwd: agyCwd, workspace: agyCwd, gitRoot, readRoot: gitRoot ?? agyCwd };
   const { text: access, fileList } = accessGuidance(agyCwd, gitRoot ? agyCwd : null, write);
   if (command === "task") return { ...target, write, fileList, targetLabel: "task", prompt: `${request}\n\n${access}\n` };
-  const branch = branchReview ? collectBranchReview(gitRoot!, options.base as string | undefined) : null;
-  const targetLabel = branch ? `branch diff against ${branch.baseRef} (committed changes only)` : "full repository";
-  const content = branch?.content ?? `## Recent Commits\n\n${recentCommits(gitRoot!)}\n`;
-  const prompt = buildReviewPrompt(PLUGIN_ROOT, command, { focus: request, language, targetLabel, access, content });
-  return { ...target, prompt, fileList, targetLabel, outputSchema: path.join(PLUGIN_ROOT, "schemas", "review-output.schema.json") };
+  const { omittedFiles, ...input } = diffReview ? collectDiff(gitRoot!, scope, options.base as string | undefined)
+    : { targetLabel: "full repository", content: `## Recent Commits\n\n${recentCommits(gitRoot!)}\n`, omittedFiles: [] };
+  const prompt = buildReviewPrompt(PLUGIN_ROOT, command, { focus: request, language, access, ...input });
+  return { ...target, prompt, fileList, omittedFiles, targetLabel: input.targetLabel, outputSchema: path.join(PLUGIN_ROOT, "schemas", "review-output.schema.json") };
+}
+
+/** auto は、--base が無く未コミットの変更があれば作業ツリーを、無ければブランチの差分を対象にする。 */
+function collectDiff(gitRoot: string, scope: string, base: string | undefined) {
+  const worktree = scope === "branch" || base !== undefined ? null : collectWorktreeReview(gitRoot);
+  if (worktree?.content) {
+    return { targetLabel: "uncommitted changes (staged, unstaged, and untracked)", diffScope: WORKTREE_SCOPE, content: worktree.content, omittedFiles: worktree.omittedFiles };
+  }
+  const omittedFiles = worktree?.omittedFiles ?? [];
+  const note = omittedFiles.length ? ` ${omittedFiles.length} uncommitted file(s) may have changed but cannot be included, for example ${displayPath(omittedFiles[0]!.path)}: ${omittedFiles[0]!.reason}.` : "";
+  if (scope === "working-tree") throw new CompanionError(`There are no uncommitted changes to review.${note}`, "no-changes");
+  try {
+    const branch = collectBranchReview(gitRoot, base);
+    return { targetLabel: `branch diff against ${branch.baseRef} (committed changes only)`, diffScope: BRANCH_SCOPE, content: branch.content, omittedFiles };
+  } catch (error) {
+    if (note && error instanceof CompanionError) error.message += note;
+    throw error;
+  }
 }
 
 function recentCommits(gitRoot: string): string {

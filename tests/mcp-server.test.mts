@@ -98,6 +98,8 @@ test("arguments become separate argv entries and long text goes to stdin", () =>
   const focus = "--write  \"quoted\"\n--base x ";
   assert.deepEqual(build("adversarial_review", { cwd, language: "ja", base: "main", model: "m", focus }).args,
     ["adversarial-review", "--language", "ja", "--base", "main", "--model", "m", "--", focus]);
+  assert.deepEqual(build("review", { cwd, language: "ja", scope: "working-tree", effort: "low" }).args, ["review", "--language", "ja", "--scope", "working-tree", "--effort", "low"]);
+  assert.deepEqual(build("audit", { cwd, language: "ja", effort: "max" }).args, ["audit", "--language", "ja", "--effort", "max"]);
   assert.deepEqual(build("audit", { cwd, language: "en", focus: " " }).args, ["audit", "--language", "en"]);
   assert.deepEqual(build("setup", { cwd }), { args: ["setup"], cwd, input: "" });
   assert.deepEqual(build("rescue", { cwd, task: focus }), { args: ["task"], cwd, input: focus });
@@ -115,6 +117,8 @@ test("invalid arguments are rejected before the companion starts", () => {
     ["review", { ...valid, language: "not a tag" }, /language/i],
     ["review", { ...valid, write: true }, /Unknown argument: write/],
     ["review", { ...valid, base: "--output=x" }, /base is not valid/],
+    ["review", { ...valid, scope: "staged" }, /scope must be one of/],
+    ["audit", { ...valid, scope: "branch" }, /Unknown argument: scope/],
     ["review", { ...valid, focus: "a\0b" }, /NUL/],
     ["review", { ...valid, focus: "a".repeat(12001) }, /at most 12000/],
     ["review", [], /must be an object/],

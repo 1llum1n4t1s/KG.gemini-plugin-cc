@@ -1,5 +1,6 @@
 // fake agy と一時リポジトリで companion を丸ごと実行する。実物の agy は呼ばない。
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -175,7 +176,7 @@ describe("launch and normal completion", () => {
         assert.ok(promptOf(outcome.record).startsWith("Find the bug. --write\n"));
         const report = outcome.json();
         assert.equal(report.finalMessage, "No bug.");
-        assert.deepEqual(Object.keys(report).sort(), ["agyStatus", "approvalStops", "changedFiles", "error", "fileList", "finalMessage", "model", "outsideReads", "outsideWrites", "permissionDenials", "sessionId",
+        assert.deepEqual(Object.keys(report).sort(), ["agyStatus", "approvalStops", "changedFiles", "error", "fileList", "finalMessage", "model", "omittedFiles", "outsideReads", "outsideWrites", "permissionDenials", "sessionId",
             "status", "stderr", "stopReason", "turnStopUnconfirmed", "unexpectedTools", "unlistedWrites", "usage", "workspaceChangeCount", "workspaceChanges", "workspaceCheck"]);
     });
     test("task outside git skips the workspace check and the file list", async () => {
@@ -609,7 +610,7 @@ describe("refusals before launch", () => {
         await refused(repo, ["task", "--json --resume fix it"], "unsupported-option");
         for (const command of ["review", "adversarial-review", "audit"])
             await refused(repo, [command, "--json", "--write"], "unsupported-option");
-        await refused(repo, ["audit", "--json", "--effort", "high"], "unsupported-option");
+        await refused(repo, ["audit", "--json", "--effort", "huge"], "invalid-arguments");
         const text = await run(repo, ["task", "--resume", "fix it"]);
         assert.equal(text.code, 1);
         assert.match(text.stderr, /--resume is not supported/);
@@ -696,11 +697,16 @@ describe("refusals before launch", () => {
         assert.ok(report.error.guidance);
         assert.deepEqual([report.reviewText, report.result, report.parseError, report.workspaceCheck], ["", null, null, "skipped"]);
     });
-    test("review rejects the working tree scope, an empty diff, and an oversized diff", async () => {
+    test("review rejects bad scopes, an empty diff, and an oversized diff", async () => {
         const repo = newRepo();
-        await refused(repo, ["review", "--json", "--scope", "working-tree"], "unsupported-option");
-        write(repo, "uncommitted.ts", "1\n");
+        await refused(repo, ["review", "--json", "--scope", "staged"], "invalid-arguments");
+        await refused(repo, ["review", "--json", "--scope", "working-tree", "--base", "main"], "invalid-arguments");
+        await refused(repo, ["review", "--json", "--scope", "working-tree"], "no-changes");
         await refused(repo, ["review", "--json"], "no-changes");
+        write(repo, "uncommitted.ts", "1\n");
+        await refused(repo, ["review", "--json", "--scope", "branch"], "no-changes");
+        await refused(repo, ["review", "--json", "--base", "main"], "no-changes");
+        fs.rmSync(path.join(repo, "uncommitted.ts"));
         git(repo, "switch", "-q", "-c", "submodule");
         write(repo, ".gitmodules", "[submodule \"dep\"]\n\tpath = dep\n\turl = ./dep\n\tignore = all\n");
         git(repo, "add", ".gitmodules");
@@ -721,15 +727,232 @@ describe("refusals before launch", () => {
             write(repo, "src/sum.ts", "export const sum = 2;\n");
             git(repo, "commit", "-q", "-am", "change sum");
             write(repo, "src/sum.ts", "export const sum = 3;\n");
-            const outcome = await run(repo, [command, "--json"], { events: recorded(repo) });
+            const outcome = await run(repo, [command, "--json", "--scope", "branch", "--effort", "low"], { events: recorded(repo) });
             assert.equal(outcome.code, 0, outcome.stdout + outcome.stderr);
             const prompt = promptOf(outcome.record);
             for (const expected of ["branch diff against main (committed changes only)", "change sum", "+export const sum = 2;", "Do not use run_command"])
                 assert.ok(prompt.includes(expected), expected);
             assert.ok(!prompt.includes("sum = 3"));
+            assert.equal(outcome.record.args[outcome.record.args.indexOf("--effort") + 1], "low");
             assert.ok(!prompt.includes("{{"));
             assert.equal(prompt.includes("adversarial software review"), command === "adversarial-review");
         });
+});
+describe("uncommitted changes", () => {
+    const scratchCount = () => fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith("gemini-review-")).length;
+    async function reviewed(repo) {
+        const response = JSON.stringify({ verdict: "approve", summary: "Fine.", findings: [], next_steps: [] });
+        const outcome = await run(repo, ["review", "--json"], { events: [resultEvent({ response })] });
+        assert.equal(outcome.code, 0, outcome.stdout + outcome.stderr);
+        const prompt = promptOf(outcome.record);
+        const part = (title) => prompt.split(`## ${title}`)[1]?.split("\n## ")[0] ?? "";
+        return { prompt, staged: part("Staged Diff"), unstaged: part("Unstaged Diff"), untracked: part("Untracked Files"), omitted: outcome.json().omittedFiles };
+    }
+    const indexOf = (repo) => fs.readFileSync(path.join(repo, ".git", "index"));
+    test("staged, unstaged, deleted, and untracked changes are embedded without touching the repository", async () => {
+        const repo = newRepo();
+        write(repo, "gone.ts", "export const gone = 1;\n");
+        write(repo, "日本 語.txt", "a\n");
+        fs.writeFileSync(path.join(repo, "image.bin"), Buffer.from([0, 1, 2]));
+        git(repo, "add", "-A");
+        git(repo, "commit", "-q", "-m", "more");
+        write(repo, "src/sum.ts", "export const sum = 2;\n");
+        git(repo, "add", "-A");
+        write(repo, "src/sum.ts", "export const sum = 3;\n");
+        write(repo, "日本 語.txt", "b\n");
+        write(repo, "new dir/new.ts", "export const fresh = true;\n");
+        write(repo, "ignored/secret.txt", "do not send\n");
+        fs.writeFileSync(path.join(repo, "image.bin"), Buffer.from([0, 9, 9]));
+        fs.rmSync(path.join(repo, "gone.ts"));
+        const marker = path.join(newDirectory("marker"), "ran").replaceAll("\\", "/");
+        write(repo, ".git/hooks/post-index-change", `#!/bin/sh\ntouch '${marker}'\n`);
+        fs.chmodSync(path.join(repo, ".git/hooks/post-index-change"), 0o755);
+        const before = indexOf(repo);
+        const objects = fs.readdirSync(path.join(repo, ".git/objects")).sort();
+        git(repo, "config", "hook.planted.event", "post-index-change");
+        git(repo, "config", "hook.planted.command", `touch '${marker}'`);
+        const scratch = scratchCount();
+        const { prompt, staged, unstaged, untracked } = await reviewed(repo);
+        assert.ok(prompt.includes("Target: uncommitted changes"));
+        assert.ok(prompt.includes("covers uncommitted changes only") && !prompt.includes("{{"));
+        assert.ok(staged.includes("-export const sum = 1;\n+export const sum = 2;") && !staged.includes("sum = 3"));
+        for (const expected of ["-export const sum = 2;\n+export const sum = 3;", "-export const gone = 1;", "+++ b/日本 語.txt", "+export const fresh = true;"])
+            assert.ok(unstaged.includes(expected), expected);
+        assert.match(unstaged, /Binary files .*image\.bin differ/);
+        assert.ok(untracked.includes("new dir/new.ts"));
+        assert.ok(!prompt.includes("do not send"));
+        assert.ok(before.equals(indexOf(repo)));
+        assert.deepEqual(fs.readdirSync(path.join(repo, ".git/objects")).sort(), objects);
+        assert.equal(fs.existsSync(marker), false);
+        assert.ok(scratchCount() <= scratch);
+    });
+    test("auto falls back to the branch only when nothing is uncommitted", async () => {
+        const repo = newRepo();
+        git(repo, "checkout", "-q", "-b", "feature");
+        write(repo, "src/sum.ts", "export const sum = 2;\n");
+        git(repo, "commit", "-q", "-am", "change sum");
+        assert.ok((await reviewed(repo)).prompt.includes("branch diff against main"));
+        write(repo, "src/sum.ts", "export const sum = 3;\n");
+        const { prompt } = await reviewed(repo);
+        assert.ok(prompt.includes("+export const sum = 3;") && !prompt.includes("sum = 1"));
+    });
+    test("a repository without commits can be reviewed", async () => {
+        const repo = newDirectory("unborn");
+        git(repo, "init", "-q", "-b", "main");
+        write(repo, "a.ts", "staged\n");
+        git(repo, "add", "a.ts");
+        write(repo, "b.ts", "untracked\n");
+        write(repo, "empty.ts", "");
+        git(repo, "add", "-N", "b.ts", "empty.ts");
+        const { staged, unstaged, untracked } = await reviewed(repo);
+        assert.ok(untracked.includes("b.ts") && untracked.includes("empty.ts"));
+        assert.match(unstaged, /new file mode 100644[\s\S]*b\/empty\.ts|b\/empty\.ts[\s\S]*new file mode 100644/);
+        assert.ok(staged.includes("+staged") && !staged.includes("b.ts"));
+        assert.ok(unstaged.includes("+untracked"));
+    });
+    test("line ending conversion is not reported as a change", async () => {
+        const repo = newRepo();
+        write(repo, "crlf.txt", "a\r\nb\r\n");
+        write(repo, "id.txt", "$Id$\n");
+        git(repo, "add", "-A");
+        git(repo, "commit", "-q", "-m", "crlf");
+        git(repo, "config", "core.autocrlf", "true");
+        write(repo, ".gitattributes", "id.txt ident\nkept.txt -text\n");
+        write(repo, "kept.txt", "x\n");
+        git(repo, "add", "-A");
+        git(repo, "commit", "-q", "-m", "attributes");
+        write(repo, "src/sum.ts", "export const sum = 1;\r\n");
+        write(repo, "id.txt", "$Id: 0123 $\n");
+        write(repo, ".git/info/attributes", "old.txt crlf\n");
+        write(repo, "old.txt", "1\n");
+        write(repo, "lone.txt", "1\n2\r3\n");
+        git(repo, "-c", "core.autocrlf=false", "add", "old.txt", "lone.txt");
+        git(repo, "commit", "-q", "-m", "attribute and lone CR");
+        write(repo, "old.txt", "1\r\n");
+        await refusedReview(repo);
+        write(repo, "lone.txt", "1\r\n2\r3\r\n");
+        write(repo, "src/sum.ts", "export const sum = 1;\r\nexport const two = 2;\r\n");
+        write(repo, "crlf.txt", "a\r\nc\r\n");
+        write(repo, "kept.txt", "x\r\n");
+        const { unstaged } = await reviewed(repo);
+        assert.ok(unstaged.includes(" export const sum = 1;\n+export const two = 2;\n"));
+        assert.ok(unstaged.includes(" a\r\n-b\r\n+c\r\n"));
+        assert.ok(unstaged.includes("-x\n+x\r\n"));
+        assert.ok(unstaged.includes("b/lone.txt") && !unstaged.includes("old.txt"));
+    });
+    async function refusedReview(repo, classification = "no-changes") {
+        const outcome = await run(repo, ["review", "--json", "--scope", "working-tree"], { events: [resultEvent()] });
+        assert.equal(outcome.code, 1, outcome.stdout);
+        assert.equal(outcome.record, null);
+        assert.equal(outcome.json().error.classification, classification, outcome.stdout);
+        return outcome.json().error.message;
+    }
+    test("filtered, large, nested, and ignored-by-flag files are left out, and no filter runs", async () => {
+        const repo = newRepo();
+        const marker = path.join(newDirectory("marker"), "ran").replaceAll("\\", "/");
+        const large = "large content";
+        const pointer = `version https://git-lfs.github.com/spec/v1\noid sha256:${createHash("sha256").update(large).digest("hex")}\nsize ${large.length}\n`;
+        write(repo, "model.dat", pointer);
+        write(repo, "secret.key", "encrypted\n");
+        write(repo, "local.cfg", "shared\n");
+        write(repo, "skipped.cfg", "shared\n");
+        write(repo, ".gitattributes", "*.dat filter=lfs\n*.key filter=planted\n");
+        git(repo, "add", "-A");
+        git(repo, "commit", "-q", "-m", "filters");
+        git(repo, "update-index", "--assume-unchanged", "local.cfg");
+        git(repo, "update-index", "--skip-worktree", "skipped.cfg");
+        git(repo, "config", "filter.planted.clean", `touch '${marker}'; cat`);
+        git(repo, "config", "filter.lfs.clean", `touch '${marker}'; cat`);
+        write(repo, "model.dat", large);
+        write(repo, "local.cfg", "private local value\n");
+        write(repo, "skipped.cfg", "private local value\n");
+        await refusedReview(repo);
+        write(repo, "secret.key", "plain text key\n");
+        assert.match(await refusedReview(repo), /secret\.key/);
+        write(repo, "src/sum.ts", "export const sum = 2;\n");
+        write(repo, "big.log", "x".repeat(513 * 1024));
+        const nested = path.join(repo, "nested");
+        fs.mkdirSync(nested);
+        git(nested, "init", "-q");
+        write(nested, "a.txt", "a\n");
+        const { prompt, omitted } = await reviewed(repo);
+        assert.deepEqual(omitted.map((item) => item.path).sort(), ["big.log", "nested/", "secret.key"]);
+        assert.ok(prompt.includes("secret.key: it uses the git content filter \"planted\""));
+        assert.ok(!/plain text key|private local value|large content/.test(prompt));
+        assert.equal(fs.existsSync(marker), false);
+    });
+    test("a folder replaced by a link is not followed", async () => {
+        const repo = newRepo();
+        const outside = newDirectory("outside");
+        write(outside, "sum.ts", "outside content\n");
+        write(outside, "deep/secret.txt", "outside content\n");
+        fs.rmSync(path.join(repo, "src"), { recursive: true });
+        fs.symlinkSync(outside, path.join(repo, "src"), "junction");
+        fs.symlinkSync(outside, path.join(repo, "linked"), "junction");
+        const { prompt, unstaged } = await reviewed(repo);
+        assert.ok(unstaged.includes("-export const sum = 1;"));
+        assert.ok(!prompt.includes("outside content"));
+    });
+    test("auto reports the changes it cannot include when it falls back to the branch", async () => {
+        const repo = newRepo();
+        write(repo, "big.log", "x".repeat(513 * 1024));
+        const outcome = await run(repo, ["review", "--json"], { events: [resultEvent()] });
+        assert.equal(outcome.json().error.classification, "no-changes");
+        assert.match(outcome.json().error.message, /big\.log/);
+        git(repo, "checkout", "-q", "-b", "feature");
+        write(repo, "src/sum.ts", "export const sum = 2;\n");
+        git(repo, "commit", "-q", "-am", "change sum");
+        const { prompt, omitted } = await reviewed(repo);
+        assert.ok(prompt.includes("branch diff against main"));
+        assert.deepEqual(omitted.map((item) => item.path), ["big.log"]);
+    });
+    test("an executable bit change is shown even when the content filter is not run", { skip: process.platform === "win32" }, async () => {
+        const repo = newRepo();
+        const large = "large content";
+        write(repo, "tool.dat", `version https://git-lfs.github.com/spec/v1\noid sha256:${createHash("sha256").update(large).digest("hex")}\nsize ${large.length}\n`);
+        git(repo, "add", "-A");
+        git(repo, "commit", "-q", "-m", "pointer");
+        write(repo, ".git/info/attributes", "*.dat filter=lfs\n");
+        write(repo, "tool.dat", large);
+        for (const name of ["tool.dat", "src/sum.ts"])
+            fs.chmodSync(path.join(repo, name), 0o755);
+        const { unstaged } = await reviewed(repo);
+        assert.equal(unstaged.match(/new mode 100755/g)?.length, 2);
+    });
+    test("an existing object with the same content keeps its timestamp", async () => {
+        const repo = newRepo();
+        const id = spawnSync("git", ["rev-parse", "HEAD:src/sum.ts"], { cwd: repo, env, encoding: "utf8" }).stdout.trim();
+        const object = path.join(repo, ".git/objects", id.slice(0, 2), id.slice(2));
+        const original = fs.readFileSync(path.join(repo, "src/sum.ts"), "utf8");
+        write(repo, "src/sum.ts", "export const sum = 2;\n");
+        git(repo, "commit", "-q", "-am", "two");
+        write(repo, "src/sum.ts", original);
+        fs.utimesSync(object, 1e9, 1e9);
+        await reviewed(repo);
+        assert.equal(fs.statSync(object).mtimeMs, 1e12);
+    });
+    test("conflicts and an oversized diff are refused, and a submodule change is reported", async () => {
+        const repo = newRepo();
+        git(repo, "checkout", "-q", "-b", "other");
+        write(repo, "src/sum.ts", "export const sum = 2;\n");
+        git(repo, "commit", "-q", "-am", "two");
+        git(repo, "checkout", "-q", "main");
+        write(repo, "src/sum.ts", "export const sum = 3;\n");
+        git(repo, "commit", "-q", "-am", "three");
+        spawnSync("git", ["merge", "other"], { cwd: repo, env });
+        assert.match(await refusedReview(repo, "git"), /merge conflicts/);
+        git(repo, "merge", "--abort");
+        for (const name of ["a.txt", "b.txt"])
+            write(repo, name, `${"x".repeat(99)}\n`.repeat(3000));
+        await refusedReview(repo, "input-too-large");
+        fs.rmSync(path.join(repo, "a.txt"));
+        fs.rmSync(path.join(repo, "b.txt"));
+        git(repo, "update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,dep");
+        fs.mkdirSync(path.join(repo, "dep"));
+        const { staged, omitted } = await reviewed(repo);
+        assert.ok(staged.includes("Subproject commit 1111"));
+        assert.deepEqual(omitted, [{ path: "dep", reason: "a submodule change" }]);
+    });
 });
 describe("files planted in the workspace are not executed", () => {
     test("PATH entries inside the workspace are skipped", () => {

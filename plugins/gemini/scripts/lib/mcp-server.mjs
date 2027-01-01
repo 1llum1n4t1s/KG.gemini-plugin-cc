@@ -8,7 +8,7 @@ import { killTree } from "./agy.mjs";
 import { JsonlFramer } from "./jsonl.mjs";
 import { PLUGIN_ROOT } from "./paths.mjs";
 import { normalizeLanguageTag } from "./review.mjs";
-import { EFFORTS } from "./usage.mjs";
+import { EFFORTS, SCOPES } from "./usage.mjs";
 // バッチ受信が必須の 2025-03-26 は対応に含めない。先頭が既定。
 const PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2024-11-05"];
 // Toolport などが打ち切る 600 秒より先に止め、失敗の理由を返せるようにする。
@@ -25,25 +25,28 @@ const CWD = { type: "string", description: "Absolute path of the directory to wo
 const LANGUAGE = { type: "string", description: "BCP 47 tag of the language Gemini answers in. Use the conversation language, for example ja or en." };
 const MODEL = { type: "string", description: "Model slug listed by setup. Omit it unless the user names one." };
 const FOCUS = { type: "string", maxLength: MAX_FOCUS_LENGTH, description: "What to concentrate on, in the user's own words. Omit it when the user gave none." };
+const EFFORT = { type: "string", enum: EFFORTS, description: "Reasoning effort. Omit it unless the user names one." };
 const DIFF_PROPERTIES = {
     cwd: CWD,
     language: LANGUAGE,
     base: { type: "string", description: "Git ref to compare the current branch against. Default: the default branch." },
+    scope: { type: "string", enum: SCOPES, description: "auto (default) reviews uncommitted changes if there are any, and otherwise the branch diff. working-tree: uncommitted changes only. branch: committed changes only. base always selects the branch diff." },
     model: MODEL,
+    effort: EFFORT,
     focus: FOCUS
 };
-const DIFF_NOTE = "Covers committed changes only; uncommitted and untracked changes are not reviewed.";
+const DIFF_NOTE = "By default it covers the uncommitted changes (staged, unstaged, and untracked files) if there are any, and otherwise the committed changes of the branch; the result names the target. Choose one with scope or base.";
 export const TOOLS = [
     { name: "review", title: "Gemini code review", properties: DIFF_PROPERTIES, required: ["cwd", "language"],
-        description: `Run a read-only Gemini code review of the branch diff. ${DIFF_NOTE} ${USAGE_NOTE}` },
+        description: `Run a read-only Gemini code review of local git changes. ${DIFF_NOTE} ${USAGE_NOTE}` },
     { name: "adversarial_review", title: "Gemini adversarial review", properties: DIFF_PROPERTIES, required: ["cwd", "language"],
-        description: `Run a read-only Gemini review that challenges the approach, design choices, and assumptions of the branch diff. ${DIFF_NOTE} ${USAGE_NOTE}` },
-    { name: "audit", title: "Gemini codebase audit", properties: { cwd: CWD, language: LANGUAGE, model: MODEL, focus: FOCUS }, required: ["cwd", "language"],
+        description: `Run a read-only Gemini review that challenges the approach, design choices, and assumptions of local git changes. ${DIFF_NOTE} ${USAGE_NOTE}` },
+    { name: "audit", title: "Gemini codebase audit", properties: { cwd: CWD, language: LANGUAGE, model: MODEL, effort: EFFORT, focus: FOCUS }, required: ["cwd", "language"],
         description: `Run a read-only Gemini audit of the whole existing codebase, ignoring the current diff. ${USAGE_NOTE}` },
     { name: "rescue", title: "Delegate a task to Gemini", required: ["cwd", "task"], writes: "edits",
         properties: { cwd: CWD, task: { type: "string", description: "The concrete task, passed to Gemini unchanged." },
             write: { type: "boolean", description: "Let Gemini create and edit files under cwd, which must be in a git repository. It cannot run commands or delete or rename files. Pass true only when the user asked for that change. Default: false (read-only)." },
-            model: MODEL, effort: { type: "string", enum: EFFORTS, description: "Reasoning effort. Omit it unless the user names one." } },
+            model: MODEL, effort: EFFORT },
         description: `Delegate a concrete coding task, diagnosis, or investigation to Gemini. Read-only unless write is true. A stopped or failed run may leave partial edits, so check the changes and do not repeat it on your own. ${USAGE_NOTE}` },
     { name: "imagine", title: "Generate an image with Gemini", required: ["cwd", "prompt"], writes: "files",
         properties: { cwd: CWD, prompt: { type: "string", description: "The image description, passed unchanged." },
@@ -123,7 +126,7 @@ export function buildCompanionCall(tool, value) {
     }
     const language = normalizeLanguageTag(args.language);
     return {
-        args: [tool.name.replaceAll("_", "-"), "--language", language, ...flags(["base", "model"]), ...(args.focus?.trim() ? ["--", args.focus] : [])],
+        args: [tool.name.replaceAll("_", "-"), "--language", language, ...flags(["base", "scope", "model", "effort"]), ...(args.focus?.trim() ? ["--", args.focus] : [])],
         cwd: args.cwd, input: ""
     };
 }

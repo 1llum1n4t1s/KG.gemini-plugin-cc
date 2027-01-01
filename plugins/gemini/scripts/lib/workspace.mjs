@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { CompanionError } from "./args.mjs";
-import { escapeFormatControls, findGitRoot, gitOutput, runGit } from "./git.mjs";
+import { displayPath, findGitRoot, gitOutput, runGit } from "./git.mjs";
 import { AGENT_DIRECTORIES, hasProtectedDirectory, isInside, PROTECTED_DIRECTORIES } from "./paths.mjs";
 const MAX_LISTING_BYTES = 64 * 1024;
 const AGENT_CONFIG_FILES = [".gemini/config.json",
@@ -76,7 +76,7 @@ export function accessGuidance(agyCwd, listingCwd, writable = false) {
         const shown = [];
         let bytes = 0;
         for (const file of files) {
-            const line = escapeFormatControls(/[\x00-\x1f\x7f]/.test(file) ? JSON.stringify(file) : file);
+            const line = displayPath(file);
             bytes += Buffer.byteLength(line) + 1;
             if (bytes > MAX_LISTING_BYTES)
                 break;
@@ -91,7 +91,7 @@ export function accessGuidance(agyCwd, listingCwd, writable = false) {
     return { text: lines.join("\n"), fileList };
 }
 /** 無ければ null。追跡中のフォルダーがファイルに置き換わっていると、POSIX では ENOTDIR になる。 */
-function lstat(file) {
+export function lstat(file) {
     try {
         return fs.lstatSync(file, { throwIfNoEntry: false }) ?? null;
     }

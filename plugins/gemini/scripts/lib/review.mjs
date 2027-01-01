@@ -44,6 +44,7 @@ export function buildReviewPrompt(root, command, input) {
     const focus = input.focus.trim();
     const variables = {
         TARGET_LABEL: input.targetLabel,
+        DIFF_SCOPE: input.diffScope ?? "",
         USER_FOCUS: focus ? input.focus : command === "audit" ? DEFAULT_AUDIT_FOCUS : "No extra focus provided.",
         RESPONSE_LANGUAGE_RULE: languageRule(input.language, focus),
         WORKSPACE_ACCESS: input.access,
