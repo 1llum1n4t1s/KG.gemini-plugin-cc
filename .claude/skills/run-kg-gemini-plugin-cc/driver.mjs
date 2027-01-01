@@ -29,7 +29,7 @@ try {
   writeFileSync(gitconfig, '[user]\n\tname = driver\n\temail = driver@example.invalid\n[core]\n\tautocrlf = false\n');
   const repo = join(temp, 'repo');
   mkdirSync(repo);
-  const env = { ...process.env, GIT_CONFIG_GLOBAL: gitconfig, GIT_CONFIG_NOSYSTEM: '1' };
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: gitconfig, GIT_CONFIG_NOSYSTEM: '1', GEMINI_COMPANION_DATA: join(temp, 'data'), GEMINI_COMPANION_SESSION_ID: '', GEMINI_PLUGIN_LANGUAGE: 'en' };
   const git = (...args) => assert.equal(exec('git', args, { cwd: repo, env }).status, 0, `git ${args[0]}`);
   git('init', '-q', '-b', 'main');
   writeFileSync(join(repo, 'sum.ts'), 'export const sum = 1;\n');

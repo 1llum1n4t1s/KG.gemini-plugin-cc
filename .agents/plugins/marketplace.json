@@ -1,0 +1,20 @@
+{
+  "name": "kagayoi-gemini",
+  "interface": {
+    "displayName": "Kagayoi Gemini"
+  },
+  "plugins": [
+    {
+      "name": "gemini",
+      "source": {
+        "source": "local",
+        "path": "./plugins/gemini"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

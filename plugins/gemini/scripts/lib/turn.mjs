@@ -5,30 +5,30 @@ import process from "node:process";
 import { findAgy, ownDeadlineMs, readTimeoutSeconds, runOwned } from "./agy.mjs";
 import { CompanionError, parseCompanionArgs } from "./args.mjs";
 import { classifyTurn, TurnRecorder, WRITE_POLICY } from "./events.mjs";
+import { t } from "./i18n.mjs";
 import { JsonlFramer } from "./jsonl.mjs";
 import { brainDirectory, canonical, PLUGIN_ROOT, PROTECTED_DIRECTORIES } from "./paths.mjs";
-import { USAGE } from "./usage.mjs";
+import { isJobId } from "./state.mjs";
+import { usage } from "./usage.mjs";
 import { compareSnapshots, splitChanges, takeSnapshot } from "./workspace.mjs";
-// 解析はするが受け付けないフラグ。一覧から外すと本文扱いになり、黙って実行されるため。
-const UNSUPPORTED_FLAGS = ["background", "resume", "resume-last", "stop-gate"];
 const MAX_CHANGES = 50;
 const READ_ONLY_SETTINGS = path.join(PLUGIN_ROOT, "config", "read-only-settings.json");
 export function resolveDirectory(value) {
     const directory = path.resolve(value ?? process.cwd());
     if (!fs.statSync(directory, { throwIfNoEntry: false })?.isDirectory()) {
-        throw new CompanionError(`Not a directory: ${directory}`, "invalid-arguments");
+        throw new CompanionError(t("err.not_directory", { path: directory }), "invalid-arguments");
     }
     return directory;
 }
-// --prompt-file（cwd 基準）→ 位置引数 → パイプ標準入力の順で選び、空なら失敗にする。
-export async function readTaskPrompt(file, positionals, cwd) {
+// --prompt-file（cwd 基準）→ 位置引数 → パイプ標準入力の順で選ぶ。空なら fallback を使い、それも無ければ失敗にする。
+export async function readTaskPrompt(file, positionals, cwd, fallback = "") {
     let text = "";
     if (file) {
         try {
             text = fs.readFileSync(path.resolve(cwd, file), "utf8");
         }
         catch (error) {
-            throw new CompanionError(`The prompt file could not be read: ${error.message}`, "invalid-arguments");
+            throw new CompanionError(t("err.prompt_file", { message: error.message }), "invalid-arguments");
         }
     }
     else if (positionals.length) {
@@ -39,18 +39,28 @@ export async function readTaskPrompt(file, positionals, cwd) {
         for await (const chunk of process.stdin)
             text += chunk;
     }
+    if (!text.trim() && fallback)
+        return fallback;
     if (!text.trim())
-        throw new CompanionError("A prompt is required: pass it as arguments, with --prompt-file, or on stdin.", "invalid-arguments");
+        throw new CompanionError(t("err.prompt_missing"), "invalid-arguments");
     return text;
 }
-function rejectUnsupportedFlags(options, allowWrite) {
-    for (const flag of UNSUPPORTED_FLAGS) {
+// 受け付けないコマンドでも解析はする。本文扱いになり、黙って実行されるのを防ぐため。
+function checkModes(options, modes) {
+    const unsupported = ["stop-gate", ...modes.background ? [] : ["background"], ...modes.resume ? [] : ["resume", "resume-last"]];
+    for (const flag of unsupported) {
         if (options[flag])
-            throw new CompanionError(`--${flag} is not supported: this plugin runs one new conversation in the foreground.`, "unsupported-option");
+            throw new CompanionError(t("err.unsupported_flag", { flag }), "unsupported-option");
     }
-    if (options.write && !allowWrite)
-        throw new CompanionError("--write is supported only by task.", "unsupported-option");
+    if (options.write && !modes.write)
+        throw new CompanionError(t("err.write_task_only"), "unsupported-option");
+    if (options.background && options.wait)
+        throw new CompanionError(t("err.background_or_wait"), "invalid-arguments");
+    if (options.fresh && (options.resume || options["resume-last"]))
+        throw new CompanionError(t("err.resume_or_fresh"), "invalid-arguments");
 }
+// 本文を ID と読み違えないよう、agy の会話かジョブの ID の形をした引数だけを --resume の値にする。
+const isResumeTarget = (next) => /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(next) || isJobId(next);
 /**
  * 書き込みを許すときの設定。write_file(*) の deny は allow より優先されて全部止まるので外し、
  * cwd の外は agy の既定（承認が要る操作を、ヘッドレスでは断る）に任せる。
@@ -61,9 +71,11 @@ function writeSettings(cwd) {
         .concat(PROTECTED_DIRECTORIES.map((name) => `write_file(${path.join(cwd, name)})`));
     return JSON.stringify(settings);
 }
-function agyArguments(options, { outputSchema, write, cwd }, timeoutSeconds) {
+function agyArguments(options, { outputSchema, write, cwd, conversation }, timeoutSeconds) {
     const args = ["--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands",
         "--settings", write ? writeSettings(cwd) : READ_ONLY_SETTINGS];
+    if (conversation)
+        args.push("--conversation", conversation);
     if (options.model)
         args.push("--model", options.model);
     if (options.effort)
@@ -73,11 +85,11 @@ function agyArguments(options, { outputSchema, write, cwd }, timeoutSeconds) {
     args.push("--print-timeout", `${timeoutSeconds}s`);
     return args;
 }
-export async function execute(options, plan) {
+export async function execute(options, plan, tracker) {
     const timeoutSeconds = readTimeoutSeconds(process.env);
     const binary = findAgy(process.env, [plan.workspace, process.cwd()]);
     const before = plan.gitRoot ? takeSnapshot(plan.gitRoot) : null;
-    const recorder = new TurnRecorder();
+    const recorder = new TurnRecorder((tool) => tracker?.progress(t("progress.tool", { tool })));
     let received = false;
     const framer = new JsonlFramer((line) => { if (recorder.onLine(line))
         received = true; });
@@ -85,6 +97,7 @@ export async function execute(options, plan) {
         cwd: plan.cwd,
         input: `${JSON.stringify({ event: "user", message: { content: plan.prompt } })}\n`,
         timeoutMs: ownDeadlineMs(timeoutSeconds),
+        onStart: (pid) => tracker?.agyStarted(pid),
         onStdout: (chunk) => { framer.push(chunk); return received; }
     });
     framer.flush();
@@ -111,9 +124,14 @@ export async function execute(options, plan) {
     const brain = brainDirectory(recorder.sessionId);
     const { reportedWrites, ...tools } = recorder.auditTools(plan.cwd, brain ? [plan.readRoot, brain] : [plan.readRoot], plan.write ? WRITE_POLICY : plan.policy, brain);
     const listed = new Set(changedFiles.map((item) => canonical(path.join(plan.gitRoot, item.path))));
-    const outcome = classifyTurn(run, recorder.result);
+    let outcome = classifyTurn(run, recorder.result);
+    // 別の会話で答えたなら、頼んだ続きではない。
+    if (outcome.status === "completed" && plan.conversation && recorder.sessionId !== plan.conversation) {
+        outcome = { status: "failed", stopReason: null, classification: "conversation-mismatch", message: t("err.conversation_mismatch", { expected: plan.conversation, actual: recorder.sessionId ?? "-" }) };
+    }
     return {
         text: recorder.result?.response?.trim() ? recorder.result.response : recorder.partialText(),
+        closing: recorder.closingText(),
         structured: recorder.result?.structured_output,
         report: {
             status: outcome.status,
@@ -174,22 +192,33 @@ function failedReport(options, emptyResult, error) {
         stderr: ""
     };
 }
+/** 結果を表示する。未完了なら終了コードを 1 にする。 */
+export function printOutcome(outcome, json) {
+    if (json)
+        console.log(JSON.stringify(outcome.payload, null, 2));
+    else {
+        console.log(outcome.text);
+        for (const line of outcome.diagnostics)
+            console.error(line);
+    }
+    if (!outcome.ok)
+        process.exitCode = 1;
+}
 /**
- * 引数を解析して body を実行する。body が false を返すか失敗すれば終了コードを 1 にする。
+ * 引数を解析して body を実行し、結果を表示する。
  * --json では、起動前の失敗も emptyResult を足した同じ形の JSON で返す。
  */
-export async function runReported(argv, valueOptions, emptyResult, body, allowWrite = false) {
+export async function runReported(argv, valueOptions, emptyResult, body, modes = {}) {
     let options = {};
     try {
-        const parsed = parseCompanionArgs(argv, valueOptions, ["json", "wait", "fresh", "write", ...UNSUPPORTED_FLAGS]);
+        const parsed = parseCompanionArgs(argv, valueOptions, ["json", "wait", "fresh", "write", "background", "resume-last", "stop-gate"], { resume: isResumeTarget });
         if (parsed.help) {
-            console.log(USAGE);
+            console.log(usage());
             return;
         }
         options = parsed.options;
-        rejectUnsupportedFlags(options, allowWrite);
-        if (!await body(options, parsed.positionals))
-            process.exitCode = 1;
+        checkModes(options, modes);
+        printOutcome(await body(options, parsed.positionals), Boolean(options.json));
     }
     catch (error) {
         if (error instanceof CompanionError)

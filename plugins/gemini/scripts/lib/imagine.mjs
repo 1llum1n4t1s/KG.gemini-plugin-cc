@@ -6,8 +6,11 @@ import { CompanionError } from "./args.mjs";
 import { IMAGINE_POLICY } from "./events.mjs";
 import { escapeFormatControls, findGitRoot } from "./git.mjs";
 import { findGeneratedImages, resolveOutputDirectory, resolveReferenceImages, saveImages } from "./images.mjs";
+import { t } from "./i18n.mjs";
+import { runForeground, summarize } from "./jobs.mjs";
 import { brainDirectory } from "./paths.mjs";
 import { diagnosticLines } from "./render.mjs";
+import { resolveWorkspace } from "./state.mjs";
 import { execute, isIncomplete, readTaskPrompt, resolveDirectory, runReported } from "./turn.mjs";
 import { createScratchDirectory } from "./workspace.mjs";
 function referenceGuidance(references, directory) {
@@ -33,10 +36,10 @@ function imaginePrompt(description, aspect, references, directory) {
 }
 async function prepare(options, positionals) {
     if (options.effort !== undefined)
-        throw new CompanionError("--effort is supported only by task.", "unsupported-option");
+        throw new CompanionError(t("err.effort_imagine"), "unsupported-option");
     const aspect = options.aspect;
     if (aspect !== undefined && !/^[1-9]\d?:[1-9]\d?$/.test(aspect))
-        throw new CompanionError("--aspect must look like 16:9.", "invalid-arguments");
+        throw new CompanionError(t("err.aspect"), "invalid-arguments");
     const workspace = resolveDirectory(options.cwd);
     const description = await readTaskPrompt(options["prompt-file"], positionals, workspace);
     const found = findGitRoot(workspace);
@@ -59,59 +62,56 @@ function collectImages({ report, text }, artifactDirectory, output) {
         const generated = artifactDirectory ? findGeneratedImages(artifactDirectory, text) : [];
         unsavedPaths = generated.map((image) => image.file);
         if (!generated.length)
-            fail("agy finished without generating an image.", "no-image");
+            fail(t("err.no_image"), "no-image");
         else if (!incomplete)
             return { images: saveImages(generated, output), unsavedPaths: [] };
     }
     catch (error) {
-        fail(`The images could not be saved to ${output}: ${error.message}`, "save-failed");
+        fail(t("err.save_images", { path: output, message: error.message }), "save-failed");
     }
     return { images: [], unsavedPaths };
 }
-function printText({ report, text }, { images, unsavedPaths }, artifactDirectory) {
-    if (images.length)
-        console.log(["Saved images:", ...images.map((image) => `- ${image.path}`)].join("\n"));
-    else {
-        console.log("No image was saved.");
-        if (text)
-            console.log(text);
-        if (unsavedPaths.length)
-            console.error(["Generated but not saved (copy these instead of generating again):", ...unsavedPaths.map((file) => `- ${file}`)].join("\n"));
-        else if (artifactDirectory)
-            console.error(`Any generated files are in ${artifactDirectory}`);
-    }
-    for (const line of diagnosticLines(report))
-        console.error(line);
+function toOutcome({ report, text }, collected, artifactDirectory) {
+    const { images, unsavedPaths } = collected;
+    const diagnostics = diagnosticLines(report);
+    if (unsavedPaths.length)
+        diagnostics.unshift(t("imagine.unsaved"), ...unsavedPaths.map((file) => `- ${file}`));
+    else if (!images.length && artifactDirectory)
+        diagnostics.unshift(t("imagine.artifacts", { path: artifactDirectory }));
+    return {
+        ok: images.length > 0,
+        text: images.length ? [t("imagine.saved"), ...images.map((image) => `- ${image.path}`)].join("\n") : [t("imagine.none"), ...(text ? [text] : [])].join("\n"),
+        diagnostics,
+        payload: { ...report, finalMessage: text, ...collected, artifactDirectory }
+    };
 }
 function removeScratch(scratch) {
     try {
         fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
     }
     catch (error) {
-        console.error(`The temporary directory could not be removed: ${scratch} (${error.message})`);
+        console.error(t("imagine.scratch", { path: scratch, message: error.message }));
     }
 }
 export function runImagine(argv) {
     const emptyResult = { finalMessage: "", images: [], unsavedPaths: [], artifactDirectory: null };
     return runReported(argv, ["model", "effort", "cwd", "prompt-file", "output", "aspect", "image"], emptyResult, async (options, positionals) => {
         const { output, description, aspect, references, ...target } = await prepare(options, positionals);
-        // サブエージェントの中の操作は追えないので、ワークスペースではなく空のディレクトリで動かす。
-        const scratch = createScratchDirectory(os.tmpdir());
-        try {
-            for (const { source, name } of references)
-                fs.copyFileSync(source, path.join(scratch, name));
-            const prompt = imaginePrompt(description, aspect, references, scratch);
-            const execution = await execute(options, { ...target, prompt, cwd: scratch, readRoot: scratch, policy: IMAGINE_POLICY });
-            const artifactDirectory = brainDirectory(execution.report.sessionId);
-            const collected = collectImages(execution, artifactDirectory, output);
-            if (options.json)
-                console.log(JSON.stringify({ ...execution.report, finalMessage: execution.text, ...collected, artifactDirectory }, null, 2));
-            else
-                printText(execution, collected, artifactDirectory);
-            return collected.images.length > 0;
-        }
-        finally {
-            removeScratch(scratch);
-        }
+        const job = { kind: "imagine", write: false, summary: summarize(description), conversationId: null };
+        return runForeground(resolveWorkspace(target.workspace), job, async (tracker) => {
+            // サブエージェントの中の操作は追えないので、ワークスペースではなく空のディレクトリで動かす。
+            const scratch = createScratchDirectory(os.tmpdir());
+            try {
+                for (const { source, name } of references)
+                    fs.copyFileSync(source, path.join(scratch, name));
+                const prompt = imaginePrompt(description, aspect, references, scratch);
+                const execution = await execute(options, { ...target, prompt, cwd: scratch, readRoot: scratch, policy: IMAGINE_POLICY }, tracker);
+                const artifactDirectory = brainDirectory(execution.report.sessionId);
+                return toOutcome(execution, collectImages(execution, artifactDirectory, output), artifactDirectory);
+            }
+            finally {
+                removeScratch(scratch);
+            }
+        });
     });
 }

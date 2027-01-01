@@ -1,6 +1,6 @@
 ---
 description: Run a Gemini review that challenges the implementation approach and design choices of uncommitted changes or the committed branch diff. Sends the code to Google and uses the user's quota, so use it only when the user, or a skill the user started, asks for a Gemini adversarial review.
-argument-hint: '[--base <ref>] [--scope auto|working-tree|branch] [--effort <level>] [--language <bcp47>] [focus ...]'
+argument-hint: '[--wait|--background] [--base <ref>] [--scope auto|working-tree|branch] [--effort <level>] [--language <bcp47>] [focus ...]'
 allowed-tools: Read, Glob, Grep, Bash(bun:*), Bash(git:*)
 ---
 
@@ -16,12 +16,11 @@ Core constraint:
 - Keep the framing focused on whether the current approach is right, what assumptions it depends on, and where it could fail in real conditions.
 
 Execution rules:
-- Always run the review in the foreground. Do not use a background task, `run_in_background`, or a detached process.
-- If the leading flags before the focus include `--background`, stop and say that this command runs only in the foreground.
-- A `--wait` flag before the focus has no effect and may be forwarded; inside focus it is literal text.
+- The review runs in the foreground by default, and `--wait` before the focus says so explicitly. Do not add `--background` yourself and do not use `run_in_background`.
+- With `--background` before the focus, the companion starts a job of its own and prints its job ID at once. Return that output, which names `/gemini:status` and `/gemini:result`, and stop: do not wait for the job or poll it in this turn. Inside the focus both flags are literal text.
 
 Argument handling:
-- Known value flags are `--base`, `--scope`, `--model`, `--effort`, `--cwd`, `--language` (aliases `-m` for model and `-C` for cwd); boolean flags are `--json`, `--wait`, `--background`, `--write`, `--resume`, `--resume-last`, `--stop-gate`. Preserve supported `--key=value` forms. Forward recognized options unchanged; the companion decides how they apply.
+- Known value flags are `--base`, `--scope`, `--model`, `--effort`, `--cwd`, `--language` (aliases `-m` for model and `-C` for cwd); boolean flags are `--json`, `--wait`, `--background`, `--write`, `--resume`, `--resume-last`, `--stop-gate`. Preserve supported `--key=value` forms. Forward recognized options unchanged; the companion decides how they apply. `--wait` and `--background` cannot be combined.
 - `--effort` accepts `none`, `low`, `medium`, `high`, `xhigh`, or `max`. Pass it only when the user gives one.
 - `--write`, `--resume`, `--resume-last`, and `--stop-gate` are not supported. Pass them as flags anyway so the companion rejects them with an error; never drop them or move them into the focus.
 - While reading leading options, consume the first standalone `--` as the boundary and preserve everything after it as focus; a token needed as an option value remains a value, not a boundary. For example `--language ja -- --background` has literal focus `--background`. Never reinterpret a later `--` inside focus. Then construct the CLI argv as `flags -- <focus1argv>`.

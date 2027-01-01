@@ -12,7 +12,7 @@ Raw slash-command arguments:
 Rules:
 - Require an image description, given either as text or as `--prompt-file <path>`. If there is none, ask for it and stop.
 - Pass the description verbatim. Do not rewrite, translate, or extend it.
-- Run once, in the foreground. Every run uses the quota of the account that `agy` is signed in to, so do not retry on your own.
+- Run once, in the foreground. Background jobs are not available for images. Every run uses the quota of the account that `agy` is signed in to, so do not retry on your own.
 - Interpret only leading known options: `--image`, `--output`, `--aspect`, `--model` (`-m`), `--cwd` (`-C`), `--prompt-file`, `--json`. At the first other token or standalone `--`, the rest is the description. Never extract flags from inside it.
 - Add `--output <dir>` or `--aspect <w:h>` only when the user names one. `--output` is a directory inside the workspace; the default is `gemini-imagine/` in the current directory. The file name is chosen by `agy`.
 - `--model` selects the model that drives the run, not the image model. The image model is chosen by `agy`.

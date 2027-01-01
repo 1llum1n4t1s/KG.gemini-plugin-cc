@@ -39,7 +39,9 @@ before(() => {
     fs.copyFileSync(source, agy);
     fs.chmodSync(agy, 0o755);
   }
-  env = { ...process.env, GIT_CONFIG_GLOBAL: gitConfig, GIT_CONFIG_NOSYSTEM: "1", AGY_BIN: agy, FAKE_AGY_SCENARIO: scenarioFile(), FAKE_AGY_RECORD: recordFile() };
+  env = { ...process.env, GIT_CONFIG_GLOBAL: gitConfig, GIT_CONFIG_NOSYSTEM: "1", AGY_BIN: agy, FAKE_AGY_SCENARIO: scenarioFile(), FAKE_AGY_RECORD: recordFile(),
+    GEMINI_PLUGIN_LANGUAGE: "en", GEMINI_COMPANION_DATA: path.join(temp, "data") };
+  delete env.GEMINI_COMPANION_SESSION_ID;
   delete env.GEMINI_PLUGIN_TIMEOUT_SECONDS;
   delete env.GEMINI_MCP_TIMEOUT_SECONDS;
   fs.writeFileSync(path.join(repo, "a.txt"), "a\n");
@@ -114,7 +116,7 @@ test("invalid arguments are rejected before the companion starts", () => {
     ["review", { cwd }, /language is required/],
     ["review", { ...valid, cwd: "relative" }, /absolute path/],
     ["review", { ...valid, cwd: path.join(cwd, "gemini-mcp-missing") }, /not an existing directory/],
-    ["review", { ...valid, language: "not a tag" }, /language/i],
+    ["review", { ...valid, language: "not a tag" }, /not a tag/],
     ["review", { ...valid, write: true }, /Unknown argument: write/],
     ["review", { ...valid, base: "--output=x" }, /base is not valid/],
     ["review", { ...valid, scope: "staged" }, /scope must be one of/],

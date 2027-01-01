@@ -28,8 +28,8 @@ before(() => {
   temp = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "gemini-plugin-test-")));
   const gitConfig = path.join(temp, "gitconfig");
   fs.writeFileSync(gitConfig, "[user]\n\tname = test\n\temail = test@example.invalid\n[core]\n\tautocrlf = false\n");
-  env = { ...process.env, GIT_CONFIG_GLOBAL: gitConfig, GIT_CONFIG_NOSYSTEM: "1" };
-  delete env.GEMINI_PLUGIN_TIMEOUT_SECONDS;
+  env = { ...process.env, GIT_CONFIG_GLOBAL: gitConfig, GIT_CONFIG_NOSYSTEM: "1", GEMINI_PLUGIN_LANGUAGE: "en", GEMINI_COMPANION_DATA: path.join(temp, "data") };
+  for (const name of ["GEMINI_PLUGIN_TIMEOUT_SECONDS", "GEMINI_COMPANION_SESSION_ID", "GEMINI_COMPANION_TRANSCRIPT_PATH", "GEMINI_COMPANION_STOP_GATE"]) delete env[name];
   const source = path.join(here, "fixtures", "fake-agy.mjs");
   if (process.platform === "win32") {
     fakeAgy = path.join(temp, "agy.exe");
@@ -115,7 +115,7 @@ const promptOf = (record: { stdin: string }) => JSON.parse(record.stdin).message
 const samePath = (left: string, right: string) => assert.equal(path.relative(left, right), "");
 
 describe("help", () => {
-  for (const command of ["setup", "review", "adversarial-review", "audit", "task", "imagine"]) {
+  for (const command of ["setup", "review", "adversarial-review", "audit", "task", "imagine", "transfer", "status", "result", "cancel"]) {
     test(`${command} --help prints the usage without starting agy`, async () => {
       const outcome = await run(newDirectory("plain"), [command, "--json", "--help"]);
       assert.equal(outcome.code, 0, outcome.stderr);
@@ -192,7 +192,7 @@ describe("launch and normal completion", () => {
     assert.ok(promptOf(outcome.record).startsWith("Find the bug. --write\n"));
     const report = outcome.json();
     assert.equal(report.finalMessage, "No bug.");
-    assert.deepEqual(Object.keys(report).sort(), ["agyStatus", "approvalStops", "changedFiles", "error", "fileList", "finalMessage", "model", "omittedFiles", "outsideReads", "outsideWrites", "permissionDenials", "sessionId",
+    assert.deepEqual(Object.keys(report).sort(), ["agyStatus", "approvalStops", "changedFiles", "closingMessage", "error", "fileList", "finalMessage", "model", "omittedFiles", "outsideReads", "outsideWrites", "permissionDenials", "sessionId",
       "status", "stderr", "stopReason", "turnStopUnconfirmed", "unexpectedTools", "unlistedWrites", "usage", "workspaceChangeCount", "workspaceChanges", "workspaceCheck"]);
   });
 
@@ -637,14 +637,17 @@ describe("refusals before launch", () => {
 
   test("write, background, and resume flags", async () => {
     const repo = newRepo();
-    for (const flag of ["--background", "--resume", "--resume-last", "--stop-gate"]) {
-      await refused(repo, ["task", "--json", flag, "fix it"], "unsupported-option");
-    }
+    await refused(repo, ["task", "--json", "--stop-gate", "fix it"], "unsupported-option");
     // ホストが生の引数列を 1 引数で渡した場合も、フラグは本文にしない。
-    await refused(repo, ["task", "--json --resume fix it"], "unsupported-option");
-    for (const command of ["review", "adversarial-review", "audit"]) await refused(repo, [command, "--json", "--write"], "unsupported-option");
+    await refused(repo, ["task", "--json --stop-gate fix it"], "unsupported-option");
+    for (const command of ["review", "adversarial-review", "audit"]) {
+      for (const flag of ["--write", "--resume", "--resume-last", "--stop-gate"]) await refused(repo, [command, "--json", flag], "unsupported-option");
+    }
+    for (const flag of ["--background", "--resume"]) await refused(repo, ["imagine", "--json", flag, "a cat"], "unsupported-option");
+    await refused(repo, ["audit", "--json", "--background", "--wait"], "invalid-arguments");
+    for (const flag of ["--resume", "--resume-last"]) await refused(repo, ["task", "--json", flag, "--fresh", "fix it"], "invalid-arguments");
     await refused(repo, ["audit", "--json", "--effort", "huge"], "invalid-arguments");
-    const text = await run(repo, ["task", "--resume", "fix it"]);
+    const text = await run(repo, ["audit", "--resume", "fix it"]);
     assert.equal(text.code, 1);
     assert.match(text.stderr, /--resume is not supported/);
     assert.equal(text.record, null);
@@ -997,6 +1000,45 @@ describe("uncommitted changes", () => {
     const { staged, omitted } = await reviewed(repo);
     assert.ok(staged.includes("Subproject commit 1111"));
     assert.deepEqual(omitted, [{ path: "dep", reason: "a submodule change" }]);
+  });
+
+  test("uncommitted changes inside a submodule are reported without running its filters", async () => {
+    const repo = newRepo();
+    const marker = path.join(repo, "..", `${path.basename(repo)}-filter-ran`);
+    const dep = path.join(repo, "dep");
+    const inner = path.join(dep, "inner");
+    for (const directory of [inner, dep]) {
+      fs.mkdirSync(directory, { recursive: true });
+      git(directory, "init", "-q", "-b", "main");
+      write(directory, "lib.ts", "export const lib = 1;\n");
+      write(directory, ".gitignore", "ignored.txt\n");
+      git(directory, "add", "-A");
+      git(directory, "commit", "-q", "-m", "init");
+      git(directory, "config", "filter.spy.clean", `echo ran > "${marker.replaceAll("\\", "/")}"; cat`);
+      fs.writeFileSync(path.join(directory, ".git", "info", "attributes"), "*.ts filter=spy\n");
+    }
+    git(repo, "add", "-A");
+    git(repo, "commit", "-q", "-m", "add the submodule");
+    fs.rmSync(marker, { force: true });
+    write(repo, "src/sum.ts", "export const sum = 2;\n");
+    const expected = [{ path: "dep", reason: "a submodule change" }];
+    const omitted = async () => (await reviewed(repo)).omitted;
+    write(dep, "ignored.txt", "1\n");
+    fs.utimesSync(path.join(dep, "lib.ts"), 1e9, 1e9);
+    assert.deepEqual(await omitted(), []);
+    write(dep, "lib.ts", "export const lib = 2;\n");
+    assert.deepEqual(await omitted(), expected);
+    write(dep, "lib.ts", "export const lib = 1;\n");
+    write(dep, "new.ts", "export {};\n");
+    assert.deepEqual(await omitted(), expected);
+    git(dep, "-c", "filter.spy.clean=cat", "add", "new.ts");
+    assert.deepEqual(await omitted(), expected);
+    git(dep, "rm", "-q", "--cached", "new.ts");
+    fs.rmSync(path.join(dep, "new.ts"));
+    assert.deepEqual(await omitted(), []);
+    write(inner, "lib.ts", "export const lib = 2;\n");
+    assert.deepEqual(await omitted(), expected);
+    assert.equal(fs.existsSync(marker), false);
   });
 });
 

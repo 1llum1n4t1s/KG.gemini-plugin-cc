@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { CompanionError } from "./args.mjs";
+import { t } from "./i18n.mjs";
 import { canonical, isInside } from "./paths.mjs";
 
 const DEFAULT_OUTPUT = "gemini-imagine";
@@ -14,20 +15,20 @@ export interface SavedImage {
 
 /** 保存先のディレクトリを決める。リンクをたどった先がワークスペースの外や .git の中なら失敗にする。 */
 export function resolveOutputDirectory(value: string | undefined, cwd: string, workspace: string): string {
-  if (value !== undefined && !value.trim()) throw new CompanionError("--output must not be empty.", "invalid-arguments");
+  if (value !== undefined && !value.trim()) throw new CompanionError(t("err.output_empty"), "invalid-arguments");
   const directory = path.resolve(cwd, value ?? DEFAULT_OUTPUT);
   if (/\.(png|jpe?g|webp|gif)$/i.test(directory)) {
-    throw new CompanionError("--output takes a directory, not an image file name.", "invalid-arguments");
+    throw new CompanionError(t("err.output_file"), "invalid-arguments");
   }
   const root = canonical(workspace);
   const target = canonical(directory);
   if (!isInside(target, root) || path.relative(root, target).split(path.sep).some((part) => part.toLowerCase() === ".git")) {
-    throw new CompanionError(`--output must be inside the workspace and outside .git: ${directory}`, "invalid-arguments");
+    throw new CompanionError(t("err.output_outside", { path: directory }), "invalid-arguments");
   }
   for (let current = target; ; current = path.dirname(current)) {
     const stats = fs.statSync(current, { throwIfNoEntry: false });
     if (stats?.isDirectory()) return target;
-    if (stats) throw new CompanionError(`--output is not a directory: ${current}`, "invalid-arguments");
+    if (stats) throw new CompanionError(t("err.output_not_directory", { path: current }), "invalid-arguments");
   }
 }
 
@@ -47,9 +48,9 @@ export function resolveReferenceImages(values: string[], cwd: string): Reference
     try {
       if (fs.statSync(source).isFile()) mimeType = imageType(source);
     } catch (error) {
-      throw new CompanionError(`The reference image could not be read: ${(error as Error).message}`, "invalid-arguments");
+      throw new CompanionError(t("err.image_read", { message: (error as Error).message }), "invalid-arguments");
     }
-    if (!mimeType) throw new CompanionError(`--image must be a PNG, JPEG, or WebP file: ${source}`, "invalid-arguments");
+    if (!mimeType) throw new CompanionError(t("err.image_type", { path: source }), "invalid-arguments");
     return { source, name: `reference-${index + 1}.${EXTENSIONS[mimeType]}` };
   });
 }

@@ -5,7 +5,9 @@ import path from "node:path";
 
 import { CompanionError } from "./args.mjs";
 import { displayPath, findGitRoot, gitOutput, runGit } from "./git.mjs";
+import { t } from "./i18n.mjs";
 import { AGENT_DIRECTORIES, hasProtectedDirectory, isInside, PROTECTED_DIRECTORIES } from "./paths.mjs";
+import { ownRecords } from "./state.mjs";
 
 const MAX_LISTING_BYTES = 64 * 1024;
 const AGENT_CONFIG_FILES = [".gemini/config.json",
@@ -26,8 +28,8 @@ export function assertNoAgentConfig(cwd: string, root: string): void {
       }
     }
     if (found.length) {
-      throw new CompanionError(`agy was not started because the workspace contains agent configuration: ${found.join(", ")}`, "workspace-agent-config",
-        "Remove or move that configuration, or run from a checkout without it.");
+      throw new CompanionError(t("err.agent_config", { files: found.join(", ") }), "workspace-agent-config",
+        t("guide.agent_config"));
     }
     const parent = path.dirname(directory);
     if (path.relative(stop, directory) === "" || parent === directory) return;
@@ -49,7 +51,8 @@ export function createScratchDirectory(parent: string): string {
 
 function listFiles(cwd: string): string[] {
   // 競合中のファイルは段階ごとに出るので、重複を除く。
-  return [...new Set(gitOutput(cwd, ["ls-files", "-co", "--exclude-standard", "-z"]).split("\0").filter(Boolean))];
+  const own = ownRecords(cwd);
+  return [...new Set(gitOutput(cwd, ["ls-files", "-co", "--exclude-standard", "-z"]).split("\0").filter((name) => name && !own(name)))];
 }
 
 export interface FileList {

@@ -6,6 +6,7 @@ import process from "node:process";
 
 import { findExecutable } from "./agy.mjs";
 import { CompanionError } from "./args.mjs";
+import { t } from "./i18n.mjs";
 
 // 子 git にも継承される -c とフラグで、設定由来の外部実行を抑える。
 const GLOBAL_ARGS = [
@@ -35,7 +36,7 @@ export interface GitOptions {
 
 export function runGit(cwd: string, args: string[], options: GitOptions = {}): GitResult {
   const binary = findExecutable("git", process.env, [cwd, process.cwd()]);
-  if (!binary) throw new CompanionError("git was not found on PATH.", "git");
+  if (!binary) throw new CompanionError(t("err.git_missing"), "git");
   const [command, ...rest] = args;
   // .gitmodules の ignore = all などでサブモジュールの変更が一覧から消えると、対象外だと知らせられない。
   const diffFlags = command === "diff" || command === "log" ? ["--no-ext-diff", "--no-textconv", "--no-color", "--ignore-submodules=none"] : [];
@@ -46,9 +47,9 @@ export function runGit(cwd: string, args: string[], options: GitOptions = {}): G
     cwd, encoding: "utf8", input: options.input ?? "", maxBuffer: options.maxBuffer ?? MAX_OUTPUT_BYTES, shell: false, windowsHide: true, env
   });
   const tooLarge = (result.error as NodeJS.ErrnoException | undefined)?.code === "ENOBUFS";
-  if (result.error && !tooLarge) throw new CompanionError(`git could not run: ${result.error.message}`, "git");
+  if (result.error && !tooLarge) throw new CompanionError(t("err.git_run", { message: result.error.message }), "git");
   if (/unknown option[^\r\n]*--no-lazy-fetch/.test(result.stderr ?? "")) {
-    throw new CompanionError("git is too old: it does not support --no-lazy-fetch. Install git 2.45 or later.", "git");
+    throw new CompanionError(t("err.git_old"), "git");
   }
   return { status: result.status, stdout: result.stdout ?? "", stderr: result.stderr ?? "", tooLarge };
 }
@@ -56,7 +57,7 @@ export function runGit(cwd: string, args: string[], options: GitOptions = {}): G
 export function gitOutput(cwd: string, args: string[], options: GitOptions = {}): string {
   const result = runGit(cwd, args, options);
   if (result.tooLarge || result.status !== 0) {
-    throw new CompanionError(`git ${args.join(" ")} failed: ${result.tooLarge ? "output too large" : result.stderr.trim() || `exit code ${result.status ?? "none"}`}`, "git");
+    throw new CompanionError(t("err.git_failed", { command: args.join(" "), detail: result.tooLarge ? "output too large" : result.stderr.trim() || `exit code ${result.status ?? "none"}` }), "git");
   }
   return result.stdout;
 }
@@ -66,7 +67,7 @@ export function findGitRoot(cwd: string): string | null {
   const result = runGit(cwd, ["rev-parse", "--show-toplevel"]);
   if (result.status === 0) return result.stdout.trim();
   if (/^fatal: not a git repository(?:[ (:]|$)/m.test(result.stderr)) return null;
-  throw new CompanionError(`git repository lookup failed: ${result.stderr.trim()}`, "git");
+  throw new CompanionError(t("err.git_failed", { command: "rev-parse", detail: result.stderr.trim() }), "git");
 }
 
 /** 双方向制御やゼロ幅の書式文字を見える形にする。 */
@@ -84,7 +85,7 @@ export function displayPath(file: string): string {
 export function readDiff(root: string, args: string[], tooLargeMessage: string, options: GitOptions = {}): string {
   const diff = runGit(root, ["diff", "--submodule=short", ...args], { ...options, maxBuffer: MAX_DIFF_BYTES + 1 });
   if (diff.tooLarge || Buffer.byteLength(diff.stdout) > MAX_DIFF_BYTES) throw new CompanionError(tooLargeMessage, "input-too-large");
-  if (diff.status !== 0) throw new CompanionError(`git diff failed: ${diff.stderr.trim()}`, "git");
+  if (diff.status !== 0) throw new CompanionError(t("err.git_failed", { command: "diff", detail: diff.stderr.trim() }), "git");
   return diff.stdout;
 }
 
@@ -96,7 +97,7 @@ function detectDefaultBranch(root: string): string {
     if (runGit(root, ["show-ref", "--verify", "--quiet", `refs/heads/${candidate}`]).status === 0) return candidate;
     if (runGit(root, ["show-ref", "--verify", "--quiet", `refs/remotes/origin/${candidate}`]).status === 0) return `origin/${candidate}`;
   }
-  throw new CompanionError("The default branch could not be detected. Pass --base <ref>.", "git");
+  throw new CompanionError(t("err.default_branch"), "git");
 }
 
 interface BranchReview {
@@ -118,11 +119,11 @@ export function collectBranchReview(root: string, base?: string): BranchReview {
 
   // raw の object 比較は内容を変換しない。サブモジュールは中身を読めないので失敗にする。
   const raw = gitOutput(root, ["diff", "--raw", "--no-renames", "-z", range]).split("\0").filter(Boolean);
-  if (!raw.length) throw new CompanionError(`There are no committed changes between ${baseRef} and HEAD to review.`, "no-changes");
+  if (!raw.length) throw new CompanionError(t("err.no_commits", { base: baseRef }), "no-changes");
   if (raw.some((record) => /^:(?:160000 \d{6}|\d{6} 160000) /.test(record))) {
-    throw new CompanionError("The comparison contains submodule changes, which cannot be reviewed completely.", "git");
+    throw new CompanionError(t("err.submodules"), "git");
   }
-  const diff = readDiff(root, [range], `The branch diff exceeds ${MAX_DIFF_BYTES / 1024} KiB. Review a smaller range with --base.`);
+  const diff = readDiff(root, [range], t("err.branch_too_large", { size: MAX_DIFF_BYTES / 1024 }));
 
   return {
     baseRef,

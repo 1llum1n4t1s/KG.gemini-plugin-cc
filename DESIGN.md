@@ -1,6 +1,6 @@
 # 設計
 
-Claude Code から Google Antigravity CLI（`agy`）を読み取り専用で呼ぶ。例外は、ファイルの編集を許す `task --write`（`/gemini:rescue`）と、画像の保存を `companion` が行う画像生成（`imagine`）の 2 つである。`companion` が 1 回の前景実行を所有し、状態ファイル・常駐プロセス・hook は持たない。Claude Code の外からは、同じ `companion` を呼ぶ MCP サーバー（`gemini-mcp`）で使える。
+Claude Code から Google Antigravity CLI（`agy`）を読み取り専用で呼ぶ。例外は、ファイルの編集を許す `task --write`（`/gemini:rescue`）と、画像の保存を `companion` が行う画像生成（`imagine`）の 2 つである。1 つの `companion` が 1 回の実行を所有する。既定は前景で、`--background` では切り離した `companion` が同じ処理を 1 回だけ行う。常駐プロセスは持たない。Codex からは `codex-skills/`、その他のクライアントからは同じ `companion` を呼ぶ MCP サーバー（`gemini-mcp`）で使える。
 
 ## 流れ
 
@@ -30,6 +30,22 @@ cwd の中のファイルの作成と編集だけを許し、シェルは許さ�
 ## 画像生成（imagine）
 
 サブエージェント内の操作は追えないため、空の一時ディレクトリで実行し、画像は `companion` が保存する。詳細は [docs/design/image-generation.md](docs/design/image-generation.md) にある。
+
+## ジョブの記録と背景実行
+
+実行はすべて、リポジトリの外の利用者データ領域にワークスペース別で記録する。`status`・`result`・`cancel` と `task --resume` はこの記録を使う。守りと完了の条件は前景と背景で変わらない。次の不変条件を保つ。
+
+- 止めるのは、pid と開始時刻の両方が記録と一致するプロセスだけである。止まったことを確かめられなければ、取り消し済みにしない。`agy` の子孫が残っているかもしれない会話は再開しない。
+- 記録の置き場がリンクなら使わない。消すのは、自分が作った名前のファイルだけである。
+- 背景の依頼の全文は、実行が始まるまでしか保存しない。
+- 壊れた記録や保存の失敗で、他のジョブや回答を失わない。
+- 再開できるのは、同じワークスペースで記録した終わった会話だけである。書き込みの許可は引き継がない。
+
+置き場・落ちたジョブの判定・再開の詳細は [docs/design/background-jobs.md](docs/design/background-jobs.md) にある。
+
+## Claude Code との連携
+
+SessionStart・SessionEnd・Stop の hook を持つ。停止時のレビューは既定で無効で、有効にしたワークスペースでだけ `agy` を起動し、1 回の停止につき 1 度しか Claude を続けさせない。`transfer` は Claude の会話の文章だけを `agy` の新しい会話へ渡す。詳細は [docs/design/claude-integration.md](docs/design/claude-integration.md) にある。
 
 ## プロセスの所有
 
@@ -64,7 +80,10 @@ git の比較は object 間だけを使う。作業ツリーと比較するコ�
 - 層 D は実行中に利用者や別のプロセスが行った変更も区別せず、差として報告する。
 - git 管理外の task は作業ツリーを照合しない（`workspaceCheck: "skipped"`）。
 - `imagine` のサブエージェントが行った操作は検査しない。ワークスペース外の読み取りがあっても検出できない。
-- 未コミットの変更のうち、filter の対象や大きいファイルなどは差分に載せられず、`omittedFiles` で示すだけである。サブモジュールの中の未コミットの変更は検出しない。
+- 未コミットの変更のうち、filter の対象や大きいファイルなどは差分に載せられず、`omittedFiles` で示すだけである。サブモジュールは、中に未コミットの変更があることだけを示す。
 - 層 B の検査と `agy` の起動の間に作られた設定は検出できない。
 - Windows では、`agy` が先に終了して子孫だけが残った場合、子孫を止められない（`turnStopUnconfirmed`）。
-- companion と見張りが同時に強制終了されると、`agy` が残ることがある。
+- companion と見張りが同時に強制終了されると、`agy` が残ることがある。背景のジョブなら `status` が知らせ、`cancel` で止められる。`agy` が先に終わって子孫だけが残ったときは、`cancel` は止めずに pid を示す。
+- Windows の `cancel` は強制終了になる。`agy` が書いている途中のファイルは、途中の内容で残ることがある。
+- ジョブの記録には依頼の先頭 96 字・回答・変えたファイルの名前が残る。暗号化はしない。
+- 再開した会話には、前回までにモデルへ送った内容が残っている。前回読めた場所が今回の対象の外でも、その内容は消えない。

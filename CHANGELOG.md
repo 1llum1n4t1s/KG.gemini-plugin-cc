@@ -2,6 +2,12 @@
 
 ## 未リリース
 
+- `review`・`adversarial-review`・`audit`・`rescue`（`task`）に `--background` と `--wait` を追加しました。背景で始めた仕事は、新しい `/gemini:status`・`/gemini:result`・`/gemini:cancel` で確認・取得・取り消しができます。**前景の実行も、依頼の先頭と回答を利用者のデータ領域に記録するようになりました**。
+- `rescue`（`task`）に `--resume [id]`・`--resume-last`・`--fresh` を追加しました。同じリポジトリで行った前回の仕事の続きを頼めます。書き込みの許可は引き継ぎません。
+- `/gemini:transfer` を追加しました。今の Claude Code の会話を、`agy` で続けられる会話として渡します。会話の文章は Google へ送られます。
+- `/gemini:setup` に `--enable-review-gate` と `--disable-review-gate` を追加しました。有効にしたリポジトリでは、Claude が止まるたびに Gemini が変更を調べ、問題があれば作業を続けさせます。既定は無効です。
+- Codex のプラグインとしても入れられるようにしました。
+- CLI の表示を 9 言語（英語・日本語・中国語の簡体字と繁体字・韓国語・スペイン語・フランス語・ドイツ語・ブラジルのポルトガル語）に対応させました。`GEMINI_PLUGIN_LANGUAGE` で言語を指定できます。
 - `review` と `adversarial-review` で、未コミットの変更（ステージ済み・未ステージ・未追跡）をレビューできるようにしました。**未コミットの変更があると、既定でそちらを対象にします**。これまでどおりコミット済みの差分だけを見るには `--scope branch` か `--base <ref>` を付けます。
 - `review`・`adversarial-review`・`audit` で `--effort` を使えるようにしました。MCP サーバーでも `scope` と `effort` を渡せます。
 

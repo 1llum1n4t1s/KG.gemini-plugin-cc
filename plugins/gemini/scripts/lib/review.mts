@@ -3,12 +3,13 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { CompanionError } from "./args.mjs";
+import { t } from "./i18n.mjs";
 
 const DEFAULT_AUDIT_FOCUS = "Map the architecture and trace the highest-risk execution paths, trust boundaries, failure paths, concurrency, and tests.";
 
 /** BCP 47 言語タグを検証して正規化する（grok-plugin-cc の language.mts と同じ規則）。 */
 export function normalizeLanguageTag(language: string): string {
-  const invalid = () => new CompanionError(`Invalid BCP 47 language tag: ${language}`, "invalid-arguments");
+  const invalid = () => new CompanionError(t("err.language", { tag: language }), "invalid-arguments");
   if (/[^A-Za-z0-9-]/.test(language)) throw invalid();
   const tag = language.toLowerCase();
   // RFC 5646 の祖父タグと、Intl が扱わない extlang・private-use を許容する。
@@ -143,7 +144,7 @@ function validateReviewResult(data: any): string | null {
 /** structured_output（agy が schema 検証済み）を最優先し、無ければ本文から取り出す。 */
 export function readReviewResult(structured: unknown, response: string): { result: ReviewResult | null; parseError: string | null } {
   const data = structured && typeof structured === "object" ? structured : extractLastJsonObject(response);
-  if (data === undefined) return { result: null, parseError: response.trim() ? "No JSON object was found in the response." : "agy returned no output." };
-  const parseError = validateReviewResult(data);
-  return parseError ? { result: null, parseError } : { result: data as ReviewResult, parseError: null };
+  if (data === undefined) return { result: null, parseError: response.trim() ? t("review.no_json") : t("review.no_output") };
+  const problem = validateReviewResult(data);
+  return problem ? { result: null, parseError: t("review.invalid", { problem }) } : { result: data as ReviewResult, parseError: null };
 }

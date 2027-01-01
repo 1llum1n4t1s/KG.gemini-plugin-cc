@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { stripVTControlCharacters } from "node:util";
 import { escapeFormatControls } from "./git.mjs";
+import { t } from "./i18n.mjs";
 import { canonical, hasProtectedDirectory, isInside } from "./paths.mjs";
 /** 読み取り専用とみなすツール（不変条件の層 C）。 */
 const ALLOWED_TOOLS = new Set(["view_file", "read_file", "list_dir", "grep_search", "find_by_name", "finish", "search_web"]);
@@ -42,6 +43,14 @@ export class TurnRecorder {
     result = null;
     #steps = new Map();
     #texts = new Map();
+    /** 最後のツール呼び出しより後の発話。最後がツールなら、その前の発話。 */
+    #closing = new Set();
+    #toolSinceText = false;
+    #onTool;
+    /** onTool はツールが呼ばれるたびに 1 回呼ぶ。 */
+    constructor(onTool) {
+        this.#onTool = onTool;
+    }
     /** 1 行を取り込む。result を受け取った行では true を返す。 */
     onLine(line) {
         let event;
@@ -69,11 +78,21 @@ export class TurnRecorder {
         const key = `${step.conversation_id ?? ""}:${step.step_index}`;
         if (typeof step.text_delta === "string" && step.step_type === "agent_response") {
             this.#texts.set(key, (this.#texts.get(key) ?? "") + step.text_delta);
+            if (step.text_delta.trim() && !this.#closing.has(key)) {
+                if (this.#toolSinceText)
+                    this.#closing.clear();
+                this.#toolSinceText = false;
+                this.#closing.add(key);
+            }
         }
         const isTool = step.step_type === "tool" || step.step_type === "subagent" || step.tool_name || step.tool_info;
         if (!isTool)
             return;
         const tool = step.tool_name || step.tool_info?.name || (step.step_type === "subagent" ? "invoke_subagent" : "unknown");
+        if (!this.#steps.has(key)) {
+            this.#toolSinceText = true;
+            this.#onTool?.(String(tool));
+        }
         const record = this.#steps.get(key) ?? { tool, subagent: false, subagentTypes: new Set(), state: "", message: "", paths: new Set() };
         record.tool = tool;
         record.subagent ||= step.step_type === "subagent" || tool === "invoke_subagent" || tool === "define_subagent";
@@ -91,6 +110,10 @@ export class TurnRecorder {
     /** result が無いときに返せる、途中までの発話。 */
     partialText() {
         return [...this.#texts.values()].join("\n");
+    }
+    /** 調べた後の最後の発話。result の response には、調べる前の発話が区切りなしで付くことがある。 */
+    closingText() {
+        return [...this.#closing].map((key) => this.#texts.get(key)).join("\n");
     }
     /**
      * ツール利用を判定する。deny 設定による拒否は実行されていないので記録だけにする。
@@ -162,9 +185,9 @@ const PRINT_TIMEOUT = /print timeout after/i;
 const KNOWN_FAILURES = [
     // 「not signed in to MCP server …」は agy 自身のサインインとは別の話。
     { pattern: /not signed in(?! to )|not logged in|UNAUTHENTICATED/i, classification: "not-authenticated",
-        guidance: "Sign in to agy yourself in a terminal, then run /gemini:setup to check it." },
+        guidance: () => t("guide.sign_in") },
     { pattern: /exhausted your (?:quota|capacity)|usage limit reached|quota exceeded|RESOURCE_EXHAUSTED/i, classification: "quota-exhausted",
-        guidance: "The quota of the signed-in account is used up. Do not retry automatically; run /gemini:setup to see the usage." }
+        guidance: () => t("guide.quota") }
 ];
 /** 失敗の理由として見せる stderr の末尾。agy が AGY_ERROR の行を出していれば、それだけにする。 */
 function stderrDetail(stderr) {
@@ -194,29 +217,29 @@ export function classifyTurn(run, result) {
     return {
         ...outcome,
         message: stderr ? `${outcome.message}\n${stderr}` : outcome.message,
-        ...(known ? { classification: known.classification, guidance: known.guidance } : {})
+        ...(known ? { classification: known.classification, guidance: known.guidance() } : {})
     };
 }
 function classifyStatus(run, result) {
     if (run.timedOut)
-        return { status: "failed", stopReason: "cancelled", classification: "timeout", message: "agy did not finish before the time limit." };
+        return { status: "failed", stopReason: "cancelled", classification: "timeout", message: t("turn.timeout") };
     if (run.interrupted)
-        return { status: "cancelled", stopReason: "cancelled", classification: "interrupted", message: "The run was interrupted." };
+        return { status: "cancelled", stopReason: "cancelled", classification: "interrupted", message: t("turn.interrupted") };
     if (run.spawnError)
-        return { status: "failed", stopReason: null, classification: "agy-start-failed", message: `agy could not be started: ${run.spawnError.message}` };
+        return { status: "failed", stopReason: null, classification: "agy-start-failed", message: t("turn.start_failed", { message: run.spawnError.message }) };
     if (!result)
-        return { status: "failed", stopReason: null, classification: "no-result", message: `agy exited without a result (exit code ${run.exitCode ?? "none"}).` };
+        return { status: "failed", stopReason: null, classification: "no-result", message: t("turn.no_result", { code: run.exitCode ?? "none" }) };
     const detail = resultErrorMessage(result);
-    const message = detail ?? `agy finished with status ${result.status ?? "none"}.`;
+    const message = detail ?? t("turn.status", { status: result.status ?? "none" });
     const cutShort = typeof result.finished_reason === "string" ? result.finished_reason : "";
     switch (result.status) {
         case "SUCCESS":
             if (cutShort) {
-                return { status: "failed", stopReason: null, classification: "agy-error", message: detail ?? `agy stopped before the answer was complete (${escapeFormatControls(cutShort.slice(0, 200))}).` };
+                return { status: "failed", stopReason: null, classification: "agy-error", message: detail ?? t("turn.cut_short", { reason: escapeFormatControls(cutShort.slice(0, 200)) }) };
             }
             return run.exitCode === 0
                 ? { status: "completed", stopReason: "end_turn", classification: null, message: null }
-                : { status: "failed", stopReason: null, classification: "agy-exit", message: detail ?? (run.stoppedAfterResult ? "agy returned a result but did not exit, so it was stopped." : `agy reported success but exited with code ${run.exitCode ?? "none"}.`) };
+                : { status: "failed", stopReason: null, classification: "agy-exit", message: detail ?? (run.stoppedAfterResult ? t("turn.not_exited") : t("turn.exit_code", { code: run.exitCode ?? "none" })) };
         case "CANCELED":
         case "INTERRUPTED":
             return { status: "cancelled", stopReason: "cancelled", classification: "cancelled", message };

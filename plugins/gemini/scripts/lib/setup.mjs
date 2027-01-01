@@ -2,12 +2,14 @@
 import process from "node:process";
 import { findAgy, runOwned } from "./agy.mjs";
 import { CompanionError, parseCompanionArgs } from "./args.mjs";
+import { t } from "./i18n.mjs";
 import { PLUGIN_ROOT } from "./paths.mjs";
-import { USAGE } from "./usage.mjs";
+import { readReviewGate, resolveWorkspace, writeReviewGate } from "./state.mjs";
+import { usage } from "./usage.mjs";
 class SetupInterrupted extends Error {
     turnStopUnconfirmed;
     constructor(turnStopUnconfirmed) {
-        super("interrupted");
+        super(t("setup.interrupted"));
         this.turnStopUnconfirmed = turnStopUnconfirmed;
     }
 }
@@ -17,7 +19,7 @@ async function runAgyCommand(binary, args) {
     // 停止の合図は一度しか来ないので、次のコマンドへ進まずここで打ち切る。
     if (run.interrupted)
         throw new SetupInterrupted(run.turnStopUnconfirmed);
-    const problem = run.spawnError?.message ?? (run.timedOut ? "timed out" : null);
+    const problem = run.spawnError?.message ?? (run.timedOut ? t("setup.timed_out") : null);
     return { ...run, stdout, problem, ok: !problem && run.exitCode === 0 };
 }
 async function checkAgy(status) {
@@ -29,9 +31,9 @@ async function checkAgy(status) {
     status.turnStopUnconfirmed = version.turnStopUnconfirmed || login.turnStopUnconfirmed;
     status.authenticated = login.ok;
     if (!login.ok) {
-        status.detail = login.problem ?? ((login.stdout + login.stderr).trim() || `agy login --status exited with ${login.exitCode}`);
+        status.detail = login.problem ?? ((login.stdout + login.stderr).trim() || t("setup.exit_code", { command: "login --status", code: login.exitCode ?? "none" }));
         if (!login.problem && login.exitCode === 1)
-            status.guidance = "Sign in to agy yourself in a terminal, then run /gemini:setup again.";
+            status.guidance = t("guide.sign_in_setup");
         return;
     }
     const models = await runAgyCommand(status.binary, ["models"]);
@@ -44,33 +46,38 @@ async function checkAgy(status) {
     if (usage.ok)
         status.usage = usage.stdout.trimEnd();
     const failed = [["models", models], ["usage", usage]];
-    status.detail = failed.filter(([, run]) => !run.ok).map(([name, run]) => `agy ${name} failed: ${run.problem ?? (run.stderr.trim() || `exit ${run.exitCode}`)}`).join("; ") || null;
+    status.detail = failed.filter(([, run]) => !run.ok).map(([name, run]) => t("setup.command_failed", { command: name, detail: run.problem ?? (run.stderr.trim() || `exit ${run.exitCode}`) })).join("; ") || null;
 }
 function renderSetup(status) {
-    const lines = [status.authenticated ? "agy is installed and signed in." : `agy setup is not complete: ${status.detail}`];
+    const lines = [...status.actionsTaken, status.authenticated ? t("setup.ready") : t("setup.incomplete", { detail: status.detail })];
     if (status.binary)
-        lines.push(`Executable: ${status.binary}${status.version ? ` (version ${status.version})` : ""}`);
+        lines.push(t("setup.executable", { path: status.binary }) + (status.version ? ` ${t("setup.version", { version: status.version })}` : ""));
+    lines.push(t("setup.gate_state", { state: status.reviewGateEnabled ? t("setup.on") : t("setup.off") }));
     if (status.models.length)
-        lines.push("", "Models:", ...status.models.map((model) => `- ${model.id}: ${model.name}`));
+        lines.push("", t("setup.models"), ...status.models.map((model) => `- ${model.id}: ${model.name}`));
     if (status.usage)
-        lines.push("", "Usage:", status.usage);
+        lines.push("", t("setup.usage"), status.usage);
     if (status.authenticated && status.detail)
         lines.push("", status.detail);
     if (status.guidance)
         lines.push(status.guidance);
     if (status.turnStopUnconfirmed)
-        lines.push("An agy process could not be confirmed as stopped.");
+        lines.push(t("setup.stop_unconfirmed"));
     return lines.join("\n");
 }
 export async function runSetup(argv) {
-    const { options, positionals, help } = parseCompanionArgs(argv, [], ["json"]);
+    const { options, positionals: given, help } = parseCompanionArgs(argv, [], ["json", "enable-review-gate", "disable-review-gate"]);
+    // ホストは、引数が無いときに空の 1 引数を渡すことがある。
+    const positionals = given.filter((argument) => argument.trim());
     if (help) {
-        console.log(USAGE);
+        console.log(usage());
         return;
     }
-    const status = { authenticated: false, binary: null, version: null, models: [], usage: null, detail: null, guidance: null, turnStopUnconfirmed: false };
-    if (positionals.length) {
-        const message = `Unknown setup argument: ${positionals[0]}`;
+    const status = { authenticated: false, binary: null, version: null, models: [], usage: null, detail: null, guidance: null, turnStopUnconfirmed: false, reviewGateEnabled: false, actionsTaken: [] };
+    const enable = Boolean(options["enable-review-gate"]);
+    const disable = Boolean(options["disable-review-gate"]);
+    if (positionals.length || (enable && disable)) {
+        const message = positionals.length ? t("err.setup_argument", { argument: positionals[0] }) : t("err.gate_both");
         // setup に本文は無いので、未知の引数より後ろにある --json も指定とみなす。
         if (!options.json && !positionals.includes("--json"))
             throw new CompanionError(message, "invalid-arguments");
@@ -79,6 +86,12 @@ export async function runSetup(argv) {
         return;
     }
     try {
+        const workspace = resolveWorkspace(process.cwd());
+        if (enable || disable) {
+            writeReviewGate(workspace, enable);
+            status.actionsTaken.push(t(enable ? "setup.gate_enabled" : "setup.gate_disabled", { workspace }));
+        }
+        status.reviewGateEnabled = readReviewGate(workspace);
         await checkAgy(status);
     }
     catch (error) {

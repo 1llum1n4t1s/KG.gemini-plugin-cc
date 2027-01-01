@@ -10,6 +10,8 @@ import process from "node:process";
 
 import { CompanionError } from "./args.mjs";
 import { displayPath, escapeFormatControls, gitOutput, MAX_DIFF_BYTES, readDiff, runGit, section } from "./git.mjs";
+import { t } from "./i18n.mjs";
+import { ownRecords } from "./state.mjs";
 import { lstat } from "./workspace.mjs";
 
 // これより大きい追跡ファイルは、変わったかどうかだけを調べる。
@@ -17,7 +19,7 @@ const MAX_TRACKED_BYTES = 32 * 1024 * 1024;
 // 一時置き場へ書く、変更後の内容の合計。
 const MAX_STORED_BYTES = 256 * 1024 * 1024;
 const MAX_LISTED_OMITTED = 100;
-const TOO_LARGE = `The uncommitted diff exceeds ${MAX_DIFF_BYTES / 1024} KiB. Commit or stash part of it, or ignore generated files, and try again.`;
+const tooLarge = () => t("err.worktree_too_large", { size: MAX_DIFF_BYTES / 1024 });
 // Windows のコマンドラインの上限（32767 文字）に収める。
 const MAX_PATHSPEC_LENGTH = 16000;
 const SYMLINK = "120000";
@@ -73,8 +75,8 @@ function readIndex(root: string): Entry[] {
   const entries: Entry[] = [];
   for (const record of gitOutput(root, ["ls-files", "-v", "--stage", "-z"]).split("\0").filter(Boolean)) {
     const [, tag, mode, id, stage, name] = /^(\S) (\d{6}) ([0-9a-f]+) (\d)\t([\s\S]+)$/.exec(record) ?? [];
-    if (!name) throw new CompanionError("git ls-files returned an unexpected record.", "git");
-    if (stage !== "0") throw new CompanionError(`The index has unresolved merge conflicts (${displayPath(name)}). Resolve them first, or use --scope branch.`, "git");
+    if (!name) throw new CompanionError(t("err.git_output", { command: "ls-files" }), "git");
+    if (stage !== "0") throw new CompanionError(t("err.merge_conflicts", { path: displayPath(name) }), "git");
     if (tag === "H") entries.push({ path: name, mode: mode!, id: id! });
   }
   return entries;
@@ -87,6 +89,8 @@ function readStaged(root: string, flags: string[] = []): Map<string, string> {
   for (let at = 0; at + 1 < fields.length; at += 2) records.set(fields[at + 1]!, fields[at]!);
   return records;
 }
+
+const listUntracked = (root: string) => gitOutput(root, ["ls-files", "--others", "--exclude-standard", "-z"]).split("\0").filter(Boolean);
 
 /** git add -N だけをしたファイル。index には空のファイルとして入っているが、まだステージされていない。 */
 function readIntentToAdd(root: string, index: Entry[], staged: Map<string, string>): Set<string> {
@@ -215,17 +219,31 @@ function linkedParentFinder(root: string): (name: string) => string | null {
   return (name) => find(path.posix.dirname(name));
 }
 
-function inspectSubmodule(root: string, entry: Entry): Inspection {
+/** サブモジュールの中の未コミットの変更。外側と同じ調べ方で、filter を動かさない。調べられなければ、変わったものとして知らせる。 */
+function hasUncommittedChanges(directory: string, scratch: string): boolean {
+  try {
+    if (readStaged(directory).size || listUntracked(directory).length) return true;
+    const inner = fs.mkdtempSync(path.join(scratch, "submodule-"));
+    fs.mkdirSync(path.join(inner, "files"));
+    const { changes, omitted } = collectChanges(directory, inner, readIndex(directory), []);
+    return changes.length > 0 || omitted.length > 0;
+  } catch (error) {
+    if (error instanceof CompanionError) return true;
+    throw error;
+  }
+}
+
+function inspectSubmodule(root: string, entry: Entry, scratch: string): Inspection {
   const directory = path.join(root, entry.path);
   // 取得していないサブモジュールで git を動かすと、親リポジトリの HEAD が返る。
   const unchanged = lstat(directory)?.isDirectory()
-    && (!lstat(path.join(directory, ".git")) || runGit(directory, ["rev-parse", "--verify", "--quiet", "HEAD"]).stdout.trim() === entry.id);
+    && (!lstat(path.join(directory, ".git")) || (runGit(directory, ["rev-parse", "--verify", "--quiet", "HEAD"]).stdout.trim() === entry.id && !hasUncommittedChanges(directory, scratch)));
   return unchanged ? null : { omit: "a submodule change" };
 }
 
-function inspectTracked(root: string, entry: Entry, hasRealParent: boolean, settings: Settings): Inspection {
+function inspectTracked(root: string, entry: Entry, hasRealParent: boolean, settings: Settings, scratch: string): Inspection {
   if (entry.path.includes("\uFFFD")) return INVALID_NAME;
-  if (entry.mode === SUBMODULE) return inspectSubmodule(root, entry);
+  if (entry.mode === SUBMODULE) return inspectSubmodule(root, entry, scratch);
   const file = path.join(root, entry.path);
   const change = (current: Change["current"]): Inspection => ({ change: { path: entry.path, old: entry, current } });
   const stats = hasRealParent ? lstat(file) : null;
@@ -302,7 +320,7 @@ function collectChanges(root: string, scratch: string, index: Entry[], untracked
   let headers = 0;
   const addChange = ({ path: name, old, current }: Change) => {
     // 差分には変更ごとにパスが 2 回以上出る。必ず上限を超える件数なら、object を作る前にやめる。
-    if ((headers += 2 * Buffer.byteLength(name)) > MAX_DIFF_BYTES) throw new CompanionError(TOO_LARGE, "input-too-large");
+    if ((headers += 2 * Buffer.byteLength(name)) > MAX_DIFF_BYTES) throw new CompanionError(tooLarge(), "input-too-large");
     const content = current?.content;
     if (content && (stored += content.length) > MAX_STORED_BYTES) {
       omitted.set(name, `the changed files exceed ${MAX_STORED_BYTES / 1024 / 1024} MiB in total`);
@@ -322,7 +340,7 @@ function collectChanges(root: string, scratch: string, index: Entry[], untracked
     else if ("change" in result) addChange(result.change);
     else pending.push(result.pending);
   };
-  for (const entry of index) add(entry.path, () => inspectTracked(root, entry, !linkedParent(entry.path), settings));
+  for (const entry of index) add(entry.path, () => inspectTracked(root, entry, !linkedParent(entry.path), settings, scratch));
   for (const name of untracked) {
     const link = linkedParent(name);
     if (link) omitted.set(`${link}/`, "a linked folder");
@@ -371,7 +389,7 @@ function writeTree(root: string, entries: Entry[], env: Record<string, string>):
     const names = [...directories.keys()].filter((name) => depth(name) === level);
     const input = names.map((name) => `${directories.get(name)!.join("")}\0`).join("");
     const ids = gitOutput(root, ["mktree", "-z", "--missing", "--batch"], { env, input }).trim().split(/\r?\n/);
-    if (ids.length !== names.length) throw new CompanionError("git mktree returned an unexpected result.", "git");
+    if (ids.length !== names.length) throw new CompanionError(t("err.git_output", { command: "mktree" }), "git");
     names.forEach((name, at) => { if (level) directories.get(path.posix.dirname(name))!.push(`040000 tree ${ids[at]}\t${path.posix.basename(name)}\0`); });
     id = ids[0]!;
   }
@@ -384,21 +402,22 @@ function diffChanges(root: string, scratch: string, changes: StoredChange[], fil
   // 書くときに利用者の object 置き場を見せると、同じ内容の object の更新時刻が変わる。
   const env = { GIT_OBJECT_DIRECTORY: path.join(scratch, "objects") };
   const ids = files.length ? gitOutput(root, ["hash-object", "-w", "--no-filters", "--stdin-paths"], { env, input: `${files.join("\n")}\n` }).trim().split(/\r?\n/) : [];
-  if (ids.length !== files.length) throw new CompanionError("git hash-object returned an unexpected result.", "git");
+  if (ids.length !== files.length) throw new CompanionError(t("err.git_output", { command: "hash-object" }), "git");
   const before = writeTree(root, changes.flatMap((change) => change.old ?? []), env);
   const after = writeTree(root, changes.flatMap(({ path: name, old, current }) => current ? { path: name, mode: current.mode, id: current.file === null ? old!.id : ids[current.file]! } : []), env);
   const objects = path.resolve(root, gitOutput(root, ["rev-parse", "--git-path", "objects"]).replace(/\r?\n$/, ""));
   // 引用符で囲むと、区切り文字を含むパスも 1 つの項目として読まれる。
   const alternates = JSON.stringify(process.platform === "win32" ? objects.replaceAll("\\", "/") : objects);
-  return readDiff(root, [before, after], TOO_LARGE, { env: { ...env, GIT_ALTERNATE_OBJECT_DIRECTORIES: alternates } });
+  return readDiff(root, [before, after], tooLarge(), { env: { ...env, GIT_ALTERNATE_OBJECT_DIRECTORIES: alternates } });
 }
 
 /** HEAD から index、index から作業ツリーの順に、未コミットの差分を集める。 */
 export function collectWorktreeReview(root: string): WorktreeReview {
   const staged = readStaged(root);
-  const index = readIndex(root);
+  const own = ownRecords(root);
+  const index = readIndex(root).filter((entry) => !own(entry.path));
   const intended = readIntentToAdd(root, index, staged);
-  const untracked = [...intended, ...gitOutput(root, ["ls-files", "--others", "--exclude-standard", "-z"]).split("\0").filter(Boolean)];
+  const untracked = [...intended, ...listUntracked(root).filter((name) => !own(name))];
   const scratch = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), "gemini-review-"));
   try {
     for (const name of ["objects", "files"]) fs.mkdirSync(path.join(scratch, name));
@@ -408,9 +427,9 @@ export function collectWorktreeReview(root: string): WorktreeReview {
     }
     if (!staged.size && !changes.length) return { content: "", omittedFiles: omitted };
 
-    const stagedDiff = readDiff(root, ["--cached"], TOO_LARGE);
+    const stagedDiff = readDiff(root, ["--cached"], tooLarge());
     const unstagedDiff = diffChanges(root, scratch, changes, files);
-    if (Buffer.byteLength(stagedDiff) + Buffer.byteLength(unstagedDiff) > MAX_DIFF_BYTES) throw new CompanionError(TOO_LARGE, "input-too-large");
+    if (Buffer.byteLength(stagedDiff) + Buffer.byteLength(unstagedDiff) > MAX_DIFF_BYTES) throw new CompanionError(tooLarge(), "input-too-large");
 
     const notShown = omitted.slice(0, MAX_LISTED_OMITTED).map((item) => `${displayPath(item.path)}: ${item.reason}`);
     if (omitted.length > notShown.length) notShown.push(`[and ${omitted.length - notShown.length} more]`);

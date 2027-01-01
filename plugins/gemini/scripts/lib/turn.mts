@@ -6,17 +6,24 @@ import process from "node:process";
 import { findAgy, ownDeadlineMs, readTimeoutSeconds, runOwned } from "./agy.mjs";
 import { CompanionError, parseCompanionArgs, type ParsedArgs } from "./args.mjs";
 import { classifyTurn, TurnRecorder, WRITE_POLICY, type ToolPolicy } from "./events.mjs";
+import { t } from "./i18n.mjs";
+import type { Outcome, Tracker } from "./jobs.mjs";
 import { JsonlFramer } from "./jsonl.mjs";
 import { brainDirectory, canonical, PLUGIN_ROOT, PROTECTED_DIRECTORIES } from "./paths.mjs";
 import type { TurnReport } from "./render.mjs";
-import { USAGE } from "./usage.mjs";
+import { isJobId } from "./state.mjs";
+import { usage } from "./usage.mjs";
 import { compareSnapshots, splitChanges, takeSnapshot, type FileList, type Snapshot, type WorkspaceChange } from "./workspace.mjs";
 import type { OmittedFile } from "./worktree.mjs";
 
 export type Options = ParsedArgs["options"];
 
-// 解析はするが受け付けないフラグ。一覧から外すと本文扱いになり、黙って実行されるため。
-const UNSUPPORTED_FLAGS = ["background", "resume", "resume-last", "stop-gate"];
+/** コマンドごとに受け付ける、実行のしかたのフラグ。 */
+export interface Modes {
+  background?: boolean;
+  write?: boolean;
+  resume?: boolean;
+}
 const MAX_CHANGES = 50;
 
 const READ_ONLY_SETTINGS = path.join(PLUGIN_ROOT, "config", "read-only-settings.json");
@@ -24,19 +31,19 @@ const READ_ONLY_SETTINGS = path.join(PLUGIN_ROOT, "config", "read-only-settings.
 export function resolveDirectory(value: string | undefined): string {
   const directory = path.resolve(value ?? process.cwd());
   if (!fs.statSync(directory, { throwIfNoEntry: false })?.isDirectory()) {
-    throw new CompanionError(`Not a directory: ${directory}`, "invalid-arguments");
+    throw new CompanionError(t("err.not_directory", { path: directory }), "invalid-arguments");
   }
   return directory;
 }
 
-// --prompt-file（cwd 基準）→ 位置引数 → パイプ標準入力の順で選び、空なら失敗にする。
-export async function readTaskPrompt(file: string | undefined, positionals: string[], cwd: string): Promise<string> {
+// --prompt-file（cwd 基準）→ 位置引数 → パイプ標準入力の順で選ぶ。空なら fallback を使い、それも無ければ失敗にする。
+export async function readTaskPrompt(file: string | undefined, positionals: string[], cwd: string, fallback = ""): Promise<string> {
   let text = "";
   if (file) {
     try {
       text = fs.readFileSync(path.resolve(cwd, file), "utf8");
     } catch (error) {
-      throw new CompanionError(`The prompt file could not be read: ${(error as Error).message}`, "invalid-arguments");
+      throw new CompanionError(t("err.prompt_file", { message: (error as Error).message }), "invalid-arguments");
     }
   } else if (positionals.length) {
     text = positionals.join(" ");
@@ -44,16 +51,24 @@ export async function readTaskPrompt(file: string | undefined, positionals: stri
     process.stdin.setEncoding("utf8");
     for await (const chunk of process.stdin) text += chunk;
   }
-  if (!text.trim()) throw new CompanionError("A prompt is required: pass it as arguments, with --prompt-file, or on stdin.", "invalid-arguments");
+  if (!text.trim() && fallback) return fallback;
+  if (!text.trim()) throw new CompanionError(t("err.prompt_missing"), "invalid-arguments");
   return text;
 }
 
-function rejectUnsupportedFlags(options: Options, allowWrite: boolean): void {
-  for (const flag of UNSUPPORTED_FLAGS) {
-    if (options[flag]) throw new CompanionError(`--${flag} is not supported: this plugin runs one new conversation in the foreground.`, "unsupported-option");
+// 受け付けないコマンドでも解析はする。本文扱いになり、黙って実行されるのを防ぐため。
+function checkModes(options: Options, modes: Modes): void {
+  const unsupported = ["stop-gate", ...modes.background ? [] : ["background"], ...modes.resume ? [] : ["resume", "resume-last"]];
+  for (const flag of unsupported) {
+    if (options[flag]) throw new CompanionError(t("err.unsupported_flag", { flag }), "unsupported-option");
   }
-  if (options.write && !allowWrite) throw new CompanionError("--write is supported only by task.", "unsupported-option");
+  if (options.write && !modes.write) throw new CompanionError(t("err.write_task_only"), "unsupported-option");
+  if (options.background && options.wait) throw new CompanionError(t("err.background_or_wait"), "invalid-arguments");
+  if (options.fresh && (options.resume || options["resume-last"])) throw new CompanionError(t("err.resume_or_fresh"), "invalid-arguments");
 }
+
+// 本文を ID と読み違えないよう、agy の会話かジョブの ID の形をした引数だけを --resume の値にする。
+const isResumeTarget = (next: string) => /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(next) || isJobId(next);
 
 export interface Plan {
   /** agy の cwd。 */
@@ -74,6 +89,8 @@ export interface Plan {
   policy?: ToolPolicy;
   /** cwd の中のファイルの作成と編集を許す。gitRoot が要る。 */
   write?: boolean;
+  /** 続ける agy の会話。 */
+  conversation?: string;
 }
 
 /**
@@ -87,9 +104,10 @@ function writeSettings(cwd: string): string {
   return JSON.stringify(settings);
 }
 
-function agyArguments(options: Options, { outputSchema, write, cwd }: Plan, timeoutSeconds: number): string[] {
+function agyArguments(options: Options, { outputSchema, write, cwd, conversation }: Plan, timeoutSeconds: number): string[] {
   const args = ["--input-format", "stream-json", "--output-format", "stream-json", "--disable-slash-commands",
     "--settings", write ? writeSettings(cwd) : READ_ONLY_SETTINGS];
+  if (conversation) args.push("--conversation", conversation);
   if (options.model) args.push("--model", options.model as string);
   if (options.effort) args.push("--effort", options.effort as string);
   if (outputSchema) args.push("--json-schema", outputSchema);
@@ -100,21 +118,24 @@ function agyArguments(options: Options, { outputSchema, write, cwd }: Plan, time
 export interface Execution {
   report: TurnReport & { sessionId: string | null } & Record<string, unknown>;
   text: string;
+  /** 最後のツール呼び出しより後の発話だけ。 */
+  closing: string;
   structured: unknown;
 }
 
-export async function execute(options: Options, plan: Plan): Promise<Execution> {
+export async function execute(options: Options, plan: Plan, tracker?: Tracker): Promise<Execution> {
   const timeoutSeconds = readTimeoutSeconds(process.env);
   const binary = findAgy(process.env, [plan.workspace, process.cwd()]);
   const before: Snapshot | null = plan.gitRoot ? takeSnapshot(plan.gitRoot) : null;
 
-  const recorder = new TurnRecorder();
+  const recorder = new TurnRecorder((tool) => tracker?.progress(t("progress.tool", { tool })));
   let received = false;
   const framer = new JsonlFramer((line) => { if (recorder.onLine(line)) received = true; });
   const run = await runOwned(binary, agyArguments(options, plan, timeoutSeconds), {
     cwd: plan.cwd,
     input: `${JSON.stringify({ event: "user", message: { content: plan.prompt } })}\n`,
     timeoutMs: ownDeadlineMs(timeoutSeconds),
+    onStart: (pid) => tracker?.agyStarted(pid),
     onStdout: (chunk) => { framer.push(chunk); return received; }
   });
   framer.flush();
@@ -139,9 +160,14 @@ export async function execute(options: Options, plan: Plan): Promise<Execution> 
   const brain = brainDirectory(recorder.sessionId);
   const { reportedWrites, ...tools } = recorder.auditTools(plan.cwd, brain ? [plan.readRoot, brain] : [plan.readRoot], plan.write ? WRITE_POLICY : plan.policy, brain);
   const listed = new Set(changedFiles.map((item) => canonical(path.join(plan.gitRoot!, item.path))));
-  const outcome = classifyTurn(run, recorder.result);
+  let outcome = classifyTurn(run, recorder.result);
+  // 別の会話で答えたなら、頼んだ続きではない。
+  if (outcome.status === "completed" && plan.conversation && recorder.sessionId !== plan.conversation) {
+    outcome = { status: "failed", stopReason: null, classification: "conversation-mismatch", message: t("err.conversation_mismatch", { expected: plan.conversation, actual: recorder.sessionId ?? "-" }) };
+  }
   return {
     text: recorder.result?.response?.trim() ? recorder.result.response : recorder.partialText(),
+    closing: recorder.closingText(),
     structured: recorder.result?.structured_output,
     report: {
       status: outcome.status,
@@ -205,19 +231,29 @@ function failedReport(options: Options, emptyResult: Record<string, unknown>, er
   };
 }
 
+/** 結果を表示する。未完了なら終了コードを 1 にする。 */
+export function printOutcome(outcome: Outcome, json: boolean): void {
+  if (json) console.log(JSON.stringify(outcome.payload, null, 2));
+  else {
+    console.log(outcome.text);
+    for (const line of outcome.diagnostics) console.error(line);
+  }
+  if (!outcome.ok) process.exitCode = 1;
+}
+
 /**
- * 引数を解析して body を実行する。body が false を返すか失敗すれば終了コードを 1 にする。
+ * 引数を解析して body を実行し、結果を表示する。
  * --json では、起動前の失敗も emptyResult を足した同じ形の JSON で返す。
  */
 export async function runReported(argv: string[], valueOptions: string[], emptyResult: Record<string, unknown>,
-  body: (options: Options, positionals: string[]) => Promise<boolean>, allowWrite = false): Promise<void> {
+  body: (options: Options, positionals: string[]) => Promise<Outcome>, modes: Modes = {}): Promise<void> {
   let options: Options = {};
   try {
-    const parsed = parseCompanionArgs(argv, valueOptions, ["json", "wait", "fresh", "write", ...UNSUPPORTED_FLAGS]);
-    if (parsed.help) { console.log(USAGE); return; }
+    const parsed = parseCompanionArgs(argv, valueOptions, ["json", "wait", "fresh", "write", "background", "resume-last", "stop-gate"], { resume: isResumeTarget });
+    if (parsed.help) { console.log(usage()); return; }
     options = parsed.options;
-    rejectUnsupportedFlags(options, allowWrite);
-    if (!await body(options, parsed.positionals)) process.exitCode = 1;
+    checkModes(options, modes);
+    printOutcome(await body(options, parsed.positionals), Boolean(options.json));
   } catch (error) {
     if (error instanceof CompanionError) options = error.parsedOptions ?? options;
     if (!options.json) throw error;

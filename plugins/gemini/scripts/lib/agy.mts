@@ -5,6 +5,7 @@ import path from "node:path";
 import process from "node:process";
 
 import { CompanionError } from "./args.mjs";
+import { t } from "./i18n.mjs";
 import { isInside, PLUGIN_ROOT } from "./paths.mjs";
 
 const WINDOWS = process.platform === "win32";
@@ -61,11 +62,11 @@ export function findExecutable(name: string, env: NodeJS.ProcessEnv, cwds: strin
 }
 
 export function findAgy(env: NodeJS.ProcessEnv, cwds: string[]): string {
-  const guidance = "Install the Google Antigravity CLI (agy) or set AGY_BIN to its absolute path, then run /gemini:setup.";
+  const guidance = t("guide.install");
   const override = env.AGY_BIN;
   if (override) {
     if (!path.isAbsolute(override) || !isFile(override) || (WINDOWS && path.extname(override).toLowerCase() !== ".exe")) {
-      throw new CompanionError(`AGY_BIN must be the absolute path of an existing executable${WINDOWS ? " (.exe)" : ""}.`, "agy-not-found", guidance);
+      throw new CompanionError(t("err.agy_bin", { suffix: WINDOWS ? " (.exe)" : "" }), "agy-not-found", guidance);
     }
     return override;
   }
@@ -74,7 +75,7 @@ export function findAgy(env: NodeJS.ProcessEnv, cwds: string[]): string {
     if (isFile(installed)) return installed;
   }
   const found = findExecutable("agy", env, cwds);
-  if (!found) throw new CompanionError("The agy executable was not found.", "agy-not-found", guidance);
+  if (!found) throw new CompanionError(t("err.agy_missing"), "agy-not-found", guidance);
   return found;
 }
 
@@ -82,7 +83,7 @@ export function readTimeoutSeconds(env: NodeJS.ProcessEnv): number {
   const raw = env.GEMINI_PLUGIN_TIMEOUT_SECONDS;
   if (!raw) return DEFAULT_TIMEOUT_SECONDS;
   if (!/^[1-9]\d*$/.test(raw) || Number(raw) > MAX_TIMEOUT_SECONDS) {
-    throw new CompanionError(`GEMINI_PLUGIN_TIMEOUT_SECONDS must be an integer from 1 to ${MAX_TIMEOUT_SECONDS}.`, "invalid-arguments");
+    throw new CompanionError(t("err.timeout_variable", { max: MAX_TIMEOUT_SECONDS }), "invalid-arguments");
   }
   return Number(raw);
 }
@@ -148,11 +149,13 @@ interface RunOptions {
   timeoutMs: number;
   /** true を返すと結果を受信済みとして、期限を猶予時間へ切り替える。 */
   onStdout: (chunk: string) => boolean | void;
+  /** input を渡す前に呼ぶ。pid を記録する前に落ちても、依頼を受け取った子は残らない。例外を投げると、input を渡さずに止めて、その例外で失敗する。 */
+  onStart?: (pid: number) => void;
 }
 
 /** 子プロセスを 1 つ起動し、終了するまで所有する。期限超過とシグナルではプロセスツリーを止める。 */
 export function runOwned(binary: string, args: string[], options: RunOptions): Promise<RunResult> {
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const result: RunResult = { exitCode: null, stderr: "", timedOut: false, interrupted: false, turnStopUnconfirmed: false, stoppedAfterResult: false, spawnError: null };
     const watch = startOwnerWatch();
     let child: ChildProcess;
@@ -163,7 +166,11 @@ export function runOwned(binary: string, args: string[], options: RunOptions): P
       resolve({ ...result, spawnError: error as Error });
       return;
     }
-    if (child.pid) watch?.stdin!.write(`${child.pid}\n`);
+    let refused: { error: unknown } | null = null;
+    if (child.pid) {
+      watch?.stdin!.write(`${child.pid}\n`);
+      try { options.onStart?.(child.pid); } catch (error) { refused = { error }; }
+    }
     const timers: NodeJS.Timeout[] = [];
     const later = (ms: number, action: () => void) => {
       const timer = setTimeout(action, ms);
@@ -190,7 +197,7 @@ export function runOwned(binary: string, args: string[], options: RunOptions): P
       watch?.stdin!.end(exited ? "done\n" : undefined);
       // 末尾だけを残したときは、文字の途中から始まることがある。
       result.stderr = truncated ? tail.toString("utf8").replace(/^\uFFFD+/, "") : tail.toString("utf8");
-      resolve(result);
+      if (refused) reject(refused.error); else resolve(result);
     };
     const stop = () => {
       if (stopping || exited) return;
@@ -251,6 +258,7 @@ export function runOwned(binary: string, args: string[], options: RunOptions): P
     child.on("close", finish);
     // 相手が読む前に終了した場合の EPIPE は、終了コード側で扱う。
     child.stdin!.on("error", () => {});
-    child.stdin!.end(options.input ?? "");
+    if (refused) stop();
+    else child.stdin!.end(options.input ?? "");
   });
 }
