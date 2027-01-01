@@ -1020,7 +1020,7 @@ describe("Claude Code hooks", () => {
 });
 
 describe("host entry points", () => {
-  const frontmatter = (file: string) => Object.fromEntries(fs.readFileSync(file, "utf8").split("---\n")[1]!.split("\n").filter(Boolean).map((line) => [line.slice(0, line.indexOf(":")), line.slice(line.indexOf(":") + 1).trim()]));
+  const frontmatter = (file: string) => Object.fromEntries(fs.readFileSync(file, "utf8").replaceAll("\r\n", "\n").split("---\n")[1]!.split("\n").filter(Boolean).map((line) => [line.slice(0, line.indexOf(":")), line.slice(line.indexOf(":") + 1).trim()]));
 
   test("the job and transfer commands run only when the user types them", () => {
     for (const command of ["status", "result", "cancel", "transfer"]) {
