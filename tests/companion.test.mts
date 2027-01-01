@@ -1033,7 +1033,8 @@ describe("uncommitted changes", () => {
     assert.deepEqual(await omitted(), expected);
     git(dep, "-c", "filter.spy.clean=cat", "add", "new.ts");
     assert.deepEqual(await omitted(), expected);
-    git(dep, "rm", "-q", "--cached", "new.ts");
+    // git rm も、変更の有無を確かめるときに filter を動かすことがある。
+    git(dep, "-c", "filter.spy.clean=cat", "rm", "-q", "--cached", "new.ts");
     fs.rmSync(path.join(dep, "new.ts"));
     assert.deepEqual(await omitted(), []);
     write(inner, "lib.ts", "export const lib = 2;\n");
